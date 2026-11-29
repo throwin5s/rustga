@@ -184,6 +184,15 @@ enum Core {
         try decode(rustga_sources_json())
     }
 
+    /// Hands a source the cookies and user agent a WebKit challenge pass produced.
+    static func setSitePass(sourceID: UInt64, cookie: String, userAgent: String) {
+        cookie.withCString { pass in
+            userAgent.withCString { agent in
+                rustga_set_source_pass(sourceID, pass, agent)
+            }
+        }
+    }
+
     /// Blocks; call from a background task.
     static func popular(sourceID: UInt64, page: Int64 = 1) throws -> [Manga] {
         try decode(rustga_popular_json(sourceID, page))

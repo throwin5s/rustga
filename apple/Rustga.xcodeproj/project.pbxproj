@@ -185,6 +185,8 @@
 					SystemConfiguration,
 					"-framework",
 					CoreFoundation,
+					"-framework",
+					JavaScriptCore,
 					"-lc++",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.example.rustga;
@@ -222,6 +224,8 @@
 					SystemConfiguration,
 					"-framework",
 					CoreFoundation,
+					"-framework",
+					JavaScriptCore,
 					"-lc++",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.example.rustga;

@@ -15,6 +15,7 @@ let package = Package(
                 .unsafeFlags(["-L../target/debug"]),
                 .linkedFramework("Security"),
                 .linkedFramework("CoreFoundation"),
+                .linkedFramework("JavaScriptCore"),
                 .linkedFramework("SystemConfiguration"),
             ]
         ),

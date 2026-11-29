@@ -93,6 +93,12 @@ pub trait Source: Send + Sync {
         false
     }
 
+    /// Cookies and browser user agent the host collected for this source's
+    /// site, such as a challenge pass the source cannot solve headlessly. Sites
+    /// bind such a pass to the browser that earned it, so the agent travels
+    /// with it. Sources that do not need one ignore this.
+    fn set_site_pass(&self, _cookie: &str, _user_agent: Option<&str>) {}
+
     /// Filters offered by this source; the host renders them.
     fn filters(&self) -> Vec<Filter> {
         Vec::new()

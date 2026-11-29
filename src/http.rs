@@ -77,6 +77,36 @@ impl HttpSource {
         self.get_with_headers(url, self.headers.clone())
     }
 
+    /// GET with extra headers (a per-request Referer or Cookie) merged over the
+    /// source's own.
+    pub fn get_with(&self, url: &str, extra: &[(&str, &str)]) -> Result<Response> {
+        self.get_with_headers(url, self.headers_with(extra))
+    }
+
+    /// GET that hands back refusals instead of an error, so a caller can read
+    /// the site's reason (a challenge, a retired token) from the body.
+    pub fn get_with_unchecked(&self, url: &str, extra: &[(&str, &str)]) -> Result<Response> {
+        self.throttle();
+        Ok(self
+            .client
+            .get(url)
+            .headers(self.headers_with(extra))
+            .send()?)
+    }
+
+    fn headers_with(&self, extra: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = self.headers.clone();
+        for (name, value) in extra {
+            if let (Ok(name), Ok(value)) = (
+                HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_str(value),
+            ) {
+                headers.insert(name, value);
+            }
+        }
+        headers
+    }
+
     fn get_with_headers(&self, url: &str, mut headers: HeaderMap) -> Result<Response> {
         self.throttle();
         let protected = reqwest::Url::parse(url).ok().is_some_and(|url| {

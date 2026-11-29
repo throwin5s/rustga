@@ -56,6 +56,8 @@ struct SeriesView: View {
     let onTrack: () -> Void
     let onOpen: (Chapter, [Chapter]) -> Void
     let onBack: () -> Void
+    let siteCheckVersion: Int
+    let onSiteCheck: () -> Void
 
     @State private var detail: Manga?
     @State private var chapters: [Chapter] = []
@@ -96,6 +98,8 @@ struct SeriesView: View {
         sourceID: UInt64,
         hero: Namespace.ID? = nil,
         progress: ReadingProgress?,
+        siteCheckVersion: Int = 0,
+        onSiteCheck: @escaping () -> Void = {},
         onTrack: @escaping () -> Void,
         onOpen: @escaping (Chapter, [Chapter]) -> Void,
         onBack: @escaping () -> Void
@@ -107,6 +111,8 @@ struct SeriesView: View {
         self.onTrack = onTrack
         self.onOpen = onOpen
         self.onBack = onBack
+        self.siteCheckVersion = siteCheckVersion
+        self.onSiteCheck = onSiteCheck
     }
 
     private var shown: Manga { detail ?? manga }
@@ -273,6 +279,10 @@ struct SeriesView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(pageBackground)
         .task { await load() }
+        .task(id: siteCheckVersion) {
+            guard siteCheckVersion > 0 else { return }
+            await reload()
+        }
     }
 
     private var header: some View {
@@ -721,11 +731,17 @@ struct SeriesView: View {
                     .frame(maxWidth: .infinity)
                     .padding(40)
             } else if let message, chapters.isEmpty {
-                Text(message)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity)
-                    .padding(40)
+                VStack(spacing: 12) {
+                    Text(message)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    if message.contains("browser check") {
+                        Button("Open Comix check") { onSiteCheck() }
+                            .buttonStyle(.borderedProminent)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(40)
             } else if visible.isEmpty {
                 Text(chapters.isEmpty ? "No chapters yet." : "No chapters match these filters.")
                     .foregroundStyle(.secondary)

@@ -303,6 +303,26 @@ pub extern "C" fn rustga_sources_json() -> *mut c_char {
     into_c_string(reply_of(Ok(sources())))
 }
 
+/// Hands a source the cookies and user agent the host's browser collected for
+/// its site, such as a challenge pass. Ignored by sources that need none.
+///
+/// # Safety
+/// `cookie` must be a valid null-terminated string; `user_agent` may be NULL.
+#[no_mangle]
+pub unsafe extern "C" fn rustga_set_source_pass(
+    source_id: u64,
+    cookie: *const c_char,
+    user_agent: *const c_char,
+) {
+    let Some(cookie) = string_arg(cookie) else {
+        return;
+    };
+    let user_agent = string_arg(user_agent);
+    if let Ok(source) = source_of(source_id) {
+        source.set_site_pass(&cookie, user_agent.as_deref());
+    }
+}
+
 /// Extract recommendations from a pasted thread. AI settings are optional JSON.
 ///
 /// # Safety

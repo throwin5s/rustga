@@ -19,6 +19,10 @@ typedef struct {
 /// Returns a string owned by the caller; free it with rustga_string_free.
 char *rustga_sources_json(void);
 
+/// Hands a source the cookies and browser user agent a WebKit challenge pass
+/// produced. `user_agent` may be NULL.
+void rustga_set_source_pass(uint64_t source_id, const char *cookie, const char *user_agent);
+
 /// Named homepage shelves, if the source publishes any. Same reply shape as
 /// rustga_search_json, with data as [{ "title", "mangas" }].
 char *rustga_sections_json(uint64_t source_id);

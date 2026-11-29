@@ -217,6 +217,7 @@ struct ContentView: View {
 
     @State private var series: Manga?
     @State private var seriesSourceID: UInt64 = 0
+    @State private var siteCheckVersion = 0
     @State private var seriesReader: ReadSession?
     @State private var homeReader: ReadSession?
     @State private var resuming = false
@@ -336,9 +337,16 @@ struct ContentView: View {
                 #endif
         }
         .sheet(item: $browserLink) { link in
-            InAppBrowser(url: link.url)
+            InAppBrowser(url: link.url) { pass, userAgent in
+                UserDefaults.standard.set(userAgent, forKey: "comixWebViewUA")
+                Core.setSitePass(sourceID: seriesSourceID, cookie: pass, userAgent: userAgent)
+                siteCheckVersion += 1
+            }
         }
-        .task { loadSources() }
+        .task {
+            loadSources()
+            restoreSitePass()
+        }
         .onChange(of: selection) { _, _ in load() }
     }
 
@@ -609,6 +617,14 @@ struct ContentView: View {
         .padding(.bottom, 22)
     }
 
+    /// The Comix API wants a Turnstile pass. Its challenge page solves it in a
+    /// real WebView; the cookie is captured when that sheet closes.
+    private func openSiteCheck() {
+        guard let url = URL(string: "https://comix.to/@waf/challenge?return=/") else { return }
+        browserLink = BrowserLink(url: url)
+    }
+
+
     private func open(_ manga: Manga) {
         if browseOnly {
             if let url = URL(string: manga.url) {
@@ -629,9 +645,15 @@ struct ContentView: View {
         #endif
         let progress = history.first { $0.matches(sourceID: sourceID, manga: manga) }
         let key = SavedManga(sourceID: sourceID, manga: manga).id
-        return SeriesView(manga: manga, sourceID: sourceID, hero: hero, progress: progress, onTrack: {
-            showSeriesTracking = true
-        }) { chapter, chapters in
+        return SeriesView(
+            manga: manga,
+            sourceID: sourceID,
+            hero: hero,
+            progress: progress,
+            siteCheckVersion: siteCheckVersion,
+            onSiteCheck: { openSiteCheck() },
+            onTrack: { showSeriesTracking = true }
+        ) { chapter, chapters in
             seriesReader = ReadSession(sourceID: sourceID, manga: manga, chapter: chapter, chapters: chapters,
                                        resume: progress?.chapter.id == chapter.id ? progress : nil)
         } onBack: {
@@ -963,6 +985,23 @@ struct ContentView: View {
                 .glassEffect(.regular.interactive(), in: Capsule())
         }
         .shadow(color: .black.opacity(0.38), radius: 18, y: 10)
+    }
+
+    /// A passed check lives in WebKit's cookie store, so a launch can reuse it
+    /// with the user agent that earned it instead of asking for another.
+    private func restoreSitePass() {
+        guard let comix = sources.first(where: { $0.name == "Comix" }),
+              let agent = UserDefaults.standard.string(forKey: "comixWebViewUA") else { return }
+        WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
+            let pass = cookies
+                .filter { $0.domain.hasSuffix("comix.to") }
+                .map { "\($0.name)=\($0.value)" }
+                .joined(separator: "; ")
+            guard !pass.isEmpty else { return }
+            Task { @MainActor in
+                Core.setSitePass(sourceID: comix.id, cookie: pass, userAgent: agent)
+            }
+        }
     }
 
     private func loadSources() {
@@ -1565,10 +1604,29 @@ private struct BrowserLink: Identifiable {
 
 private struct InAppBrowser: View {
     let url: URL
+    /// Cookies for the site plus the WebView's own user agent, which a site's
+    /// challenge pass is bound to.
+    var onCapture: ((String, String) -> Void)?
     @Environment(\.dismiss) private var dismiss
     @State private var webView = WKWebView()
     @State private var canGoBack = false
     @State private var canGoForward = false
+
+    /// Hands the page's cookies and user agent to the host before closing, so a
+    /// site check solved here can be reused by the source.
+    private func capture() {
+        guard let onCapture else { return }
+        webView.evaluateJavaScript("navigator.userAgent") { userAgent, _ in
+            WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
+                let pass = cookies
+                    .filter { $0.domain.hasSuffix("comix.to") }
+                    .map { "\($0.name)=\($0.value)" }
+                    .joined(separator: "; ")
+                guard !pass.isEmpty, let agent = userAgent as? String else { return }
+                Task { @MainActor in onCapture(pass, agent) }
+            }
+        }
+    }
 
     /// The site name for the sheet header, not the page's slug.
     private var site: String {
@@ -1588,7 +1646,10 @@ private struct InAppBrowser: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer(minLength: 8)
-                Button("Done") { dismiss() }
+                Button("Done") {
+                    capture()
+                    dismiss()
+                }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
