@@ -1,5 +1,6 @@
 import SwiftUI
 import ImageIO
+import WebKit
 
 @MainActor
 final class CoverCache {
@@ -193,7 +194,6 @@ private struct TabBar: View {
 
 struct ContentView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.openURL) private var openURL
     @State private var sources: [SourceRow] = []
     @State private var selection: UInt64 = 0
     @State private var tab: HomeTab = .browse
@@ -205,6 +205,10 @@ struct ContentView: View {
     @State private var busy = false
     @State private var showSettings = false
     @State private var showClearHistory = false
+    @State private var showTrackingAccounts = false
+    @State private var showSeriesTracking = false
+    @StateObject private var tracking = TrackingStore()
+    @State private var browserLink: BrowserLink?
     @Namespace private var seriesZoom
     #if os(iOS)
     @State private var searchVisible = true
@@ -217,6 +221,8 @@ struct ContentView: View {
     @State private var homeReader: ReadSession?
     @State private var resuming = false
     @AppStorage("discoverGlobeIcon") private var discoverGlobeIcon = false
+    @AppStorage("discoverTurboMode") private var discoverTurboMode = false
+    @AppStorage("discoverPreferredSource") private var discoverPreferredSource = ""
     @AppStorage("showBrowseTab") private var showBrowseTab = true
     @AppStorage("showLibraryTab") private var showLibraryTab = true
     @AppStorage("showDownloadsTab") private var showDownloadsTab = true
@@ -224,6 +230,9 @@ struct ContentView: View {
     @AppStorage("hideDuplicateReleases") private var hideDuplicates = true
     @AppStorage("readingHistory") private var readingHistory = Data()
     @AppStorage("savedManga") private var savedManga = Data()
+    @AppStorage("libraryUnreadOnly") private var libraryUnread = false
+    @AppStorage("libraryRecentlyUpdated") private var libraryRecentlyUpdated = false
+    @State private var libraryChapters: [String: [Chapter]] = [:]
     @AppStorage("seriesCoverArtTheme") private var seriesCoverArtTheme = false
 
     private struct ReadSession: Identifiable {
@@ -317,20 +326,60 @@ struct ContentView: View {
         .animation(reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.86), value: series?.id)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: (seriesReader ?? homeReader)?.id)
         .sheet(isPresented: $showSettings) {
-            VStack(spacing: 20) {
-                settings
-                Button("Done") { showSettings = false }
-            }
-            .padding(24)
+            settings
+                .safeAreaInset(edge: .bottom) {
+                    Button("Done") { showSettings = false }
+                        .padding()
+                }
+                #if os(macOS)
+                .frame(width: 420, height: 460)
+                #endif
+        }
+        .sheet(item: $browserLink) { link in
+            InAppBrowser(url: link.url)
         }
         .task { loadSources() }
         .onChange(of: selection) { _, _ in load() }
     }
 
     private var settings: some View {
+        ScrollView {
+            settingsContent
+                .padding(24)
+        }
+        .sheet(isPresented: $showTrackingAccounts) { TrackingAccountsView(tracking: tracking) }
+        .confirmationDialog("Clear reading history?", isPresented: $showClearHistory, titleVisibility: .visible) {
+            Button("Clear History", role: .destructive) { readingHistory = Data() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Continue Reading and last-read markers will be removed.")
+        }
+    }
+
+    private var settingsContent: some View {
         VStack(spacing: 20) {
             Text("Settings").font(.title2.bold())
+            Button("Tracking Accounts") { showTrackingAccounts = true }
             Toggle("Use the internet globe for Discover", isOn: $discoverGlobeIcon)
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("Turbo mode", isOn: $discoverTurboMode)
+                let readable = sources.filter { !$0.browseOnly }
+                Picker("Preferred reading source", selection: Binding(
+                    get: { readable.contains { String($0.id) == discoverPreferredSource } ? discoverPreferredSource : "" },
+                    set: { discoverPreferredSource = $0 }
+                )) {
+                    Text("Automatic").tag("")
+                    ForEach(readable) { source in
+                        Text(source.name).tag(String(source.id))
+                    }
+                }
+                .pickerStyle(.menu)
+                .disabled(readable.isEmpty)
+                Text("Automatic uses the first reading source. Turbo skips the match list only when that source or your chosen source has one exact title match.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             #if os(iOS)
             VStack(alignment: .leading, spacing: 8) {
                 Text("Tab bar")
@@ -360,13 +409,6 @@ struct ContentView: View {
             }
             Text("Downloaded chapters are not affected.")
                 .font(.caption).foregroundStyle(.secondary)
-        }
-        .padding(24)
-        .confirmationDialog("Clear reading history?", isPresented: $showClearHistory, titleVisibility: .visible) {
-            Button("Clear History", role: .destructive) { readingHistory = Data() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Continue Reading and last-read markers will be removed.")
         }
     }
 
@@ -439,8 +481,7 @@ struct ContentView: View {
     }
 
     private var discoverView: some View {
-        DiscoverView(sourceID: selection, sources: sources) { source, manga in
-            selection = source
+        DiscoverView(sources: sources, turboMode: discoverTurboMode, preferredSource: discoverPreferredSource) { source, manga in
             seriesSourceID = source
             series = manga
         }
@@ -452,6 +493,12 @@ struct ContentView: View {
     private var browse: some View {
         ScrollView {
             VStack(spacing: 16) {
+                if browseOnly {
+                    Label("Web only · Titles open in the in-app browser", systemImage: "globe")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 14)
+                }
                 if activeQuery == nil, let recent = history.first,
                    sources.contains(where: { $0.id == recent.sourceID }) {
                     continueReading(recent)
@@ -565,7 +612,7 @@ struct ContentView: View {
     private func open(_ manga: Manga) {
         if browseOnly {
             if let url = URL(string: manga.url) {
-                openURL(url)
+                browserLink = BrowserLink(url: url)
             }
             return
         }
@@ -581,25 +628,62 @@ struct ContentView: View {
         let hero: Namespace.ID? = nil
         #endif
         let progress = history.first { $0.matches(sourceID: sourceID, manga: manga) }
-        return SeriesView(manga: manga, sourceID: sourceID, hero: hero, progress: progress) { chapter, chapters in
+        let key = SavedManga(sourceID: sourceID, manga: manga).id
+        return SeriesView(manga: manga, sourceID: sourceID, hero: hero, progress: progress, onTrack: {
+            showSeriesTracking = true
+        }) { chapter, chapters in
             seriesReader = ReadSession(sourceID: sourceID, manga: manga, chapter: chapter, chapters: chapters,
                                        resume: progress?.chapter.id == chapter.id ? progress : nil)
         } onBack: {
             seriesReader = nil
             series = nil
         }
+        .sheet(isPresented: $showSeriesTracking) {
+            let completed = progress?.completedChapters?.compactMap { key -> Double? in
+                guard key.hasPrefix("number:") else { return nil }
+                return Double(key.dropFirst("number:".count))
+            }.filter { $0.isFinite && $0 > 0 && $0 <= 10_000 }.max()
+            SeriesTrackingView(tracking: tracking, series: key, title: manga.title, completed: completed)
+        }
     }
 
     private var library: some View {
         let entries = SavedManga.list(in: savedManga)
+        let historyByID = Dictionary(history.map { ("\($0.sourceID):\($0.manga.id)", $0) }, uniquingKeysWith: { first, _ in first })
+        let visible = entries.filter { entry in
+            guard libraryUnread, let chapters = libraryChapters[entry.id], !chapters.isEmpty else { return true }
+            let completed = historyByID[entry.id]?.completedChapters ?? []
+            return chapters.contains { !completed.contains($0.readingKey) }
+        }
+        let dates = libraryChapters.mapValues { $0.map(\.uploadedAt).max() ?? 0 }
+        let ordered = libraryRecentlyUpdated ? visible.sorted { dates[$0.id, default: 0] > dates[$1.id, default: 0] } : visible
         return Group {
             if entries.isEmpty {
                 ContentUnavailableView("No Saved Manga", systemImage: HomeTab.library.icon,
                                        description: Text("Use the bookmark on a series page to save it here."))
             } else {
                 ScrollView {
+                    HStack {
+                        Toggle("Unread only", isOn: $libraryUnread)
+                        Spacer()
+                        Picker("Sort", selection: $libraryRecentlyUpdated) {
+                            Text("Recently saved").tag(false)
+                            Text("Recently updated").tag(true)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                    }
+                    .padding(.horizontal, 20)
+                    if libraryUnread || libraryRecentlyUpdated {
+                        Text("Based on the last loaded chapter lists. Titles without chapter data stay visible.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .padding(.horizontal, 20)
+                    }
+                    if ordered.isEmpty {
+                        ContentUnavailableView("No Unread Manga", systemImage: "checkmark.circle")
+                    }
                     LazyVGrid(columns: columns, spacing: 10) {
-                        ForEach(entries) { entry in
+                        ForEach(ordered) { entry in
                             Button {
                                 seriesSourceID = entry.sourceID
                                 series = entry.manga
@@ -627,6 +711,13 @@ struct ContentView: View {
                 }
                 .scrollIndicators(.never)
             }
+        }
+        .task(id: entries.map(\.id) + [series?.id ?? ""]) {
+            var lists: [String: [Chapter]] = [:]
+            for entry in entries {
+                lists[entry.id] = await ChapterListCache.shared.chapters(for: entry.id)
+            }
+            if !Task.isCancelled { libraryChapters = lists }
         }
         #if os(macOS)
         .padding(.top, 70)
@@ -660,6 +751,10 @@ struct ContentView: View {
             updated.removeAll { $0.matches(sourceID: session.sourceID, manga: session.manga) }
             updated.insert(progress, at: 0)
             if let encoded = try? JSONEncoder().encode(updated) { readingHistory = encoded }
+            if finished, let number = chapter.number {
+                tracking.sync(series: SavedManga(sourceID: session.sourceID, manga: session.manga).id,
+                              chapter: Double(String(number)) ?? 0)
+            }
         } onBack: { onBack() }
     }
 
@@ -804,7 +899,7 @@ struct ContentView: View {
 
             Picker("Source", selection: $selection) {
                 ForEach(sources) { source in
-                    Text(source.name).tag(source.id)
+                    Text(source.browseOnly ? "\(source.name) · Web only" : source.name).tag(source.id)
                 }
             }
             .labelsHidden()
@@ -1014,8 +1109,9 @@ struct CoverCard: View, Equatable {
 }
 
 private struct DiscoverView: View {
-    let sourceID: UInt64
     let sources: [SourceRow]
+    let turboMode: Bool
+    let preferredSource: String
     let onOpen: (UInt64, Manga) -> Void
     @State private var text = ""
     @State private var useAI = false
@@ -1026,34 +1122,37 @@ private struct DiscoverView: View {
     @State private var busy = false
     @State private var error: String?
     @State private var searched = false
-    @State private var matches: [String: Manga] = [:]
-    @State private var matching: String?
     @State private var comickSections: [MangaSection] = []
     @State private var comickError: String?
     @State private var comickLoading = false
     @State private var comickLoaded = false
-    /// The Comick title whose lookup is open in the results sheet.
-    @State private var picked: Manga?
+    @State private var picked: Lookup?
+    @State private var turboStatus: String?
     /// A result waiting for the sheet to finish dismissing before it opens.
     @State private var pendingOpen: SearchMatch?
+    @State private var pendingBrowser: BrowserLink?
     @State private var found: [SearchMatch] = []
     @State private var finding = false
-    @State private var findError: String?
-    @State private var lookupSource: SourceRow?
-    @State private var searchedOthers = false
+    @State private var unavailableSources: [String] = []
+    @State private var submittedTitle = ""
     @State private var lookupID = UUID()
     /// The title in the lookup sheet's field. Comick titles often differ from
     /// the source's, so the query is editable before it is searched again.
     @State private var searchText = ""
+    /// Site page opened in the in-app browser sheet.
+    @State private var browserLink: BrowserLink?
+
+    private struct Lookup: Identifiable {
+        let id = UUID()
+        let title: String
+        var altTitles: [String] = []
+        var comickURL: URL?
+    }
 
     private struct SearchMatch: Identifiable {
         let source: SourceRow
         let manga: Manga
         var id: String { "\(source.id):\(manga.id)" }
-    }
-
-    private var otherSources: [SourceRow] {
-        sources.filter { !$0.browseOnly && $0.id != lookupSource?.id }
     }
 
     var body: some View {
@@ -1093,12 +1192,8 @@ private struct DiscoverView: View {
                         Text(recommendation.title).font(.headline)
                         if let quote = recommendation.quote { Text("“\(quote)”").font(.callout) }
                         if let why = recommendation.why { Text(why).font(.caption).foregroundStyle(.secondary) }
-                        if let manga = matches[recommendation.id] {
-                            Button("Open \(manga.title)") { onOpen(sourceID, manga) }
-                        } else {
-                            Button(matching == recommendation.id ? "Searching…" : "Find in selected source") {
-                                find(recommendation)
-                            }.disabled(matching != nil || sourceID == 0)
+                        Button("Find reading sources") {
+                            lookUp(Lookup(title: recommendation.title))
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading).padding()
                         .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
@@ -1106,27 +1201,41 @@ private struct DiscoverView: View {
             }.padding()
         }
         .task(id: comick?.id) { await loadComick() }
-        .sheet(item: $picked, onDismiss: openPending) { manga in
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let turboStatus {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(turboStatus).font(.callout)
+                    Spacer()
+                    Button("Cancel", action: cancelTurbo)
+                }
+                .padding(12)
+                .background(.bar)
+            }
+        }
+        .onDisappear(perform: cancelTurbo)
+        .sheet(item: $picked, onDismiss: openPending) { lookup in
             #if os(macOS)
-            matchResults(for: manga).frame(minWidth: 480, minHeight: 460)
+            matchResults(for: lookup).frame(minWidth: 480, minHeight: 460)
             #else
-            matchResults(for: manga)
+            matchResults(for: lookup)
             #endif
+        }
+        .sheet(item: $browserLink) { link in
+            InAppBrowser(url: link.url)
         }
     }
 
     /// The catalog-only source whose feeds fill the Discover shelves.
     private var comick: SourceRow? { sources.first { $0.name == "Comick" } }
 
-    /// The source a tapped title is looked up in: the selected one when it can
-    /// serve chapters, otherwise the first source that can. Comick itself only
-    /// publishes catalogue rows.
-    private var readingSource: SourceRow? {
-        sources.first { $0.id == sourceID && !$0.browseOnly }
-            ?? sources.first { !$0.browseOnly }
+    /// Every source that can serve chapters, with the preferred source first
+    /// so its closest match still wins a tie.
+    private var readableSources: [SourceRow] {
+        let readable = sources.filter { !$0.browseOnly }
+        guard let preferred = readable.first(where: { String($0.id) == preferredSource }) else { return readable }
+        return [preferred] + readable.filter { $0.id != preferred.id }
     }
-
-    private var readingSourceName: String { readingSource?.name ?? "your sources" }
 
     @ViewBuilder
     private var comickShelves: some View {
@@ -1134,7 +1243,7 @@ private struct DiscoverView: View {
             HStack(alignment: .firstTextBaseline) {
                 Text("Comick").font(.title3.bold())
                 Spacer(minLength: 12)
-                Text("Tap a title to search \(readingSourceName)")
+                Text(turboMode ? "Turbo on" : "Tap a title to find reading sources")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let comickError {
@@ -1154,12 +1263,23 @@ private struct DiscoverView: View {
                         ScrollView(.horizontal) {
                             LazyHStack(alignment: .top, spacing: 2) {
                                 ForEach(section.mangas) { manga in
-                                    Button { lookUp(manga) } label: {
+                                    Button {
+                                        lookUp(Lookup(title: manga.title, altTitles: manga.altTitles, comickURL: URL(string: manga.url)))
+                                    } label: {
                                         CoverCard(manga: manga)
                                             .equatable()
                                             .frame(width: 148)
                                     }
                                     .buttonStyle(CardButtonStyle())
+                                    .contextMenu {
+                                        if let url = URL(string: manga.url) {
+                                            Button {
+                                                browserLink = BrowserLink(url: url)
+                                            } label: {
+                                                Label("Open on Comick", systemImage: "safari")
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1186,26 +1306,69 @@ private struct DiscoverView: View {
         comickLoading = false
     }
 
-    /// Comick cannot open a series, so a tapped trend is searched for in the
-    /// source that can serve its chapters.
-    private func lookUp(_ manga: Manga) {
-        lookupSource = readingSource
-        searchedOthers = false
-        searchText = manga.title
-        picked = manga
-        search(manga.title, in: lookupSource.map { [$0] } ?? [])
+    /// Comick cannot open a series, so a tapped trend is searched for in every
+    /// source that can serve chapters, preferred source first. Turbo mode opens
+    /// the preferred source's best match instead of asking, falling back to the
+    /// sheet when nothing is close.
+    private func lookUp(_ lookup: Lookup) {
+        guard turboMode, let source = readableSources.first else {
+            showLookup(lookup)
+            return
+        }
+        turboLookUp(lookup, in: source)
+    }
+
+    private func turboLookUp(_ lookup: Lookup, in source: SourceRow) {
+        let token = UUID()
+        lookupID = token
+        turboStatus = "Looking for “\(lookup.title)” on \(source.name)…"
+        Task {
+            let results = try? await Task.detached(priority: .userInitiated) {
+                try Core.search(sourceID: source.id, query: lookup.title)
+            }.value
+            guard lookupID == token else { return }
+            turboStatus = nil
+            let titles = Set(([lookup.title] + lookup.altTitles).map(normalizedTitle).filter { !$0.isEmpty })
+            var seen: Set<String> = []
+            let exact = (results ?? []).filter { manga in
+                ([manga.title] + manga.altTitles).contains { titles.contains(normalizedTitle($0)) }
+                    && seen.insert(manga.id).inserted
+            }
+            if exact.count == 1, let match = exact.first {
+                onOpen(source.id, match)
+            } else {
+                showLookup(lookup)
+            }
+        }
+    }
+
+    private func normalizedTitle(_ title: String) -> String {
+        title.precomposedStringWithCanonicalMapping.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    private func cancelTurbo() {
+        guard turboStatus != nil else { return }
+        turboStatus = nil
+        lookupID = UUID()
+    }
+
+    private func showLookup(_ lookup: Lookup) {
+        turboStatus = nil
+        pendingOpen = nil
+        pendingBrowser = nil
+        searchText = lookup.title
+        picked = lookup
+        search(lookup.title, in: readableSources)
     }
 
     private func search(_ title: String, in sources: [SourceRow]) {
         let token = UUID()
         lookupID = token
+        submittedTitle = title
         found = []
-        findError = nil
+        unavailableSources = []
         finding = !sources.isEmpty
-        guard finding else {
-            findError = "No source can open chapters."
-            return
-        }
+        guard finding else { return }
         Task {
             var errors: [String] = []
             for source in sources {
@@ -1220,10 +1383,10 @@ private struct DiscoverView: View {
                     found = ranked(found, for: title)
                 } catch {
                     guard lookupID == token, picked != nil else { return }
-                    errors.append("\(source.name): \(error.localizedDescription)")
+                    errors.append(source.name)
                 }
             }
-            if !errors.isEmpty { findError = errors.joined(separator: "\n") }
+            unavailableSources = errors
             finding = false
         }
     }
@@ -1231,10 +1394,10 @@ private struct DiscoverView: View {
     /// Exact title matches first, so a loose match cannot push the right series
     /// below the fold in a small sheet.
     private func ranked(_ matches: [SearchMatch], for title: String) -> [SearchMatch] {
-        let target = title.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = normalizedTitle(title)
         func score(_ manga: Manga) -> Int {
-            let name = manga.title.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-            if name == target { return 0 }
+            let name = normalizedTitle(manga.title)
+            if name == target || manga.altTitles.contains(where: { normalizedTitle($0) == target }) { return 0 }
             if name.hasPrefix(target) || target.hasPrefix(name) { return 1 }
             if name.contains(target) { return 2 }
             return 3
@@ -1247,47 +1410,33 @@ private struct DiscoverView: View {
     private func runSearch() {
         let term = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty else { return }
-        searchedOthers = false
-        search(term, in: lookupSource.map { [$0] } ?? [])
-    }
-
-    private func searchOtherSources() {
-        let term = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !term.isEmpty, !otherSources.isEmpty else { return }
-        searchedOthers = true
-        search(term, in: otherSources)
+        search(term, in: readableSources)
     }
 
     /// Opening waits for the sheet to finish dismissing; presenting a series
     /// from under a closing sheet drops the zoom transition on iOS.
     private func openPending() {
-        lookupID = UUID()
-        guard let match = pendingOpen else { return }
-        pendingOpen = nil
-        onOpen(match.source.id, match.manga)
+        // A dismissal can land after the next card was already tapped. Bumping
+        // the lookup token then discards that search, leaving its sheet stuck
+        // on "Searching…", so only a chosen match ends a lookup here.
+        guard picked == nil else { return }
+        if let match = pendingOpen {
+            pendingOpen = nil
+            onOpen(match.source.id, match.manga)
+        } else if let link = pendingBrowser {
+            pendingBrowser = nil
+            browserLink = link
+        }
     }
 
-    private func matchResults(for manga: Manga) -> some View {
+    private func matchResults(for lookup: Lookup) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(manga.title).font(.headline).lineLimit(1)
-                    let scope = searchedOthers ? "other sources" : (lookupSource?.name ?? "your sources")
-                    HStack(spacing: 8) {
-                        Text(finding ? "Searching \(scope)…" : "Matches in \(scope)")
-                            .font(.caption).foregroundStyle(.secondary)
-                            .lineLimit(1)
-
-                        // Below the results grid this was easy to miss, so the
-                        // offer sits with the scope line instead.
-                        if !found.isEmpty, !searchedOthers, !otherSources.isEmpty, !finding {
-                            Button("Other sources", action: searchOtherSources)
-                                .font(.caption.weight(.semibold))
-                                .buttonStyle(.plain)
-                                .foregroundStyle(.tint)
-                                .accessibilityLabel("Search other sources")
-                        }
-                    }
+                    Text(lookup.title).font(.headline).lineLimit(1)
+                    Text(finding ? "Searching reading sources…" : "Reading sources")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
                 // The sheet can hand this row less height than it asks for,
                 // which clipped the second line.
@@ -1330,25 +1479,38 @@ private struct DiscoverView: View {
             .padding(.bottom, 14)
 
             Divider()
-            if found.isEmpty {
-                VStack(spacing: 14) {
-                    if finding {
-                        ProgressView()
-                    } else {
-                        Text(findError ?? "No results for “\(manga.title)”.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                        if !searchedOthers && !otherSources.isEmpty {
-                            Button("Search other sources", action: searchOtherSources)
-                                .buttonStyle(.glass)
+            ScrollView {
+                VStack(spacing: 12) {
+                    if let url = lookup.comickURL {
+                        Button {
+                            pendingBrowser = BrowserLink(url: url)
+                            picked = nil
+                        } label: {
+                            Label("Open on Comick", systemImage: "globe")
+                        }
+                        .buttonStyle(.glass)
+                    }
+                    if found.isEmpty && !finding {
+                        if readableSources.isEmpty {
+                            Text("No reading sources are available.")
+                        } else if unavailableSources.count == readableSources.count {
+                            Text("Reading sources couldn’t be reached for “\(submittedTitle)”.")
+                        } else {
+                            Text("No results for “\(submittedTitle)” in the sources that responded.")
                         }
                     }
+                    if !unavailableSources.isEmpty {
+                        Text("Couldn’t search: \(unavailableSources.joined(separator: ", "))")
+                        Button("Retry") { search(submittedTitle, in: readableSources) }
+                            .buttonStyle(.glass)
+                    }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(24)
-            } else {
-                ScrollView {
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(14)
+
+                if !found.isEmpty {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 6)], spacing: 6) {
                         ForEach(found) { match in
                             Button {
@@ -1365,13 +1527,12 @@ private struct DiscoverView: View {
                             .buttonStyle(CardButtonStyle())
                         }
                     }
-                    .padding(14)
-                    if finding { ProgressView().padding(.bottom, 14) }
-                    if findError != nil {
-                        Text("Some sources couldn’t be searched.")
-                            .font(.caption).foregroundStyle(.secondary)
-                            .padding(.bottom, 14)
-                    }
+                    .padding(.horizontal, 14)
+                }
+                if finding {
+                    ProgressView()
+                        .accessibilityLabel("Searching reading sources")
+                        .padding(14)
                 }
             }
         }
@@ -1383,7 +1544,6 @@ private struct DiscoverView: View {
         busy = true
         error = nil
         recommendations = []
-        matches = [:]
         searched = true
         Task {
             do {
@@ -1395,19 +1555,81 @@ private struct DiscoverView: View {
         }
     }
 
-    private func find(_ recommendation: Recommendation) {
-        let id = sourceID
-        matching = recommendation.id
-        error = nil
-        Task {
-            do {
-                let found = try await Task.detached(priority: .userInitiated) {
-                    try Core.search(sourceID: id, query: recommendation.title)
-                }.value
-                if let manga = found.first { matches[recommendation.id] = manga }
-                else { error = "No results in the selected source for \(recommendation.title)." }
-            } catch { self.error = error.localizedDescription }
-            matching = nil
+}
+
+/// A site page opened inside the app instead of handing off to Safari.
+private struct BrowserLink: Identifiable {
+    let url: URL
+    var id: String { url.absoluteString }
+}
+
+private struct InAppBrowser: View {
+    let url: URL
+    @Environment(\.dismiss) private var dismiss
+    @State private var webView = WKWebView()
+    @State private var canGoBack = false
+    @State private var canGoForward = false
+
+    /// The site name for the sheet header, not the page's slug.
+    private var site: String {
+        switch url.host ?? "" {
+        case "comick.dev": return "Comick"
+        case "comix.to": return "Comix"
+        default: return url.host ?? "Browser"
         }
     }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Text(site).font(.headline)
+                Text(url.lastPathComponent)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Button("Done") { dismiss() }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            Divider()
+            InAppWebView(webView: webView)
+            Divider()
+            HStack(spacing: 24) {
+                Button { webView.goBack() } label: { Label("Back", systemImage: "chevron.left") }
+                    .disabled(!canGoBack)
+                Button { webView.goForward() } label: { Label("Forward", systemImage: "chevron.right") }
+                    .disabled(!canGoForward)
+                Spacer()
+                Button { webView.reload() } label: { Label("Reload", systemImage: "arrow.clockwise") }
+            }
+            .labelStyle(.iconOnly)
+            .padding(14)
+        }
+        .onReceive(webView.publisher(for: \.canGoBack)) { canGoBack = $0 }
+        .onReceive(webView.publisher(for: \.canGoForward)) { canGoForward = $0 }
+        .task(id: url) { webView.load(URLRequest(url: url)) }
+        #if os(iOS)
+        .presentationDetents([.large])
+        #else
+        .frame(minWidth: 720, minHeight: 520)
+        #endif
+    }
 }
+
+#if os(iOS)
+private struct InAppWebView: UIViewRepresentable {
+    let webView: WKWebView
+    func makeUIView(context: Context) -> WKWebView { webView }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {}
+}
+#else
+private struct InAppWebView: NSViewRepresentable {
+    let webView: WKWebView
+    func makeNSView(context: Context) -> WKWebView { webView }
+
+    func updateNSView(_ webView: WKWebView, context: Context) {}
+}
+#endif

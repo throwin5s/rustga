@@ -53,6 +53,7 @@ struct SeriesView: View {
     /// On macOS the cover is the shared element between the grid and this page.
     let hero: Namespace.ID?
     let progress: ReadingProgress?
+    let onTrack: () -> Void
     let onOpen: (Chapter, [Chapter]) -> Void
     let onBack: () -> Void
 
@@ -78,6 +79,8 @@ struct SeriesView: View {
 
     @State private var savedChapters: Set<String> = []
     @State private var run: DownloadRun?
+    @State private var queuedDownloads: [Chapter] = []
+    @State private var failedDownloads: [Chapter] = []
     @State private var downloadNote: String?
     @State private var downloadFailure: String?
 
@@ -93,6 +96,7 @@ struct SeriesView: View {
         sourceID: UInt64,
         hero: Namespace.ID? = nil,
         progress: ReadingProgress?,
+        onTrack: @escaping () -> Void,
         onOpen: @escaping (Chapter, [Chapter]) -> Void,
         onBack: @escaping () -> Void
     ) {
@@ -100,6 +104,7 @@ struct SeriesView: View {
         self.sourceID = sourceID
         self.hero = hero
         self.progress = progress
+        self.onTrack = onTrack
         self.onOpen = onOpen
         self.onBack = onBack
     }
@@ -315,6 +320,10 @@ struct SeriesView: View {
                     .font(.caption2)
                     .foregroundStyle(downloadFailure == nil ? Color.secondary : Color.red)
                     .lineLimit(1)
+            }
+            if !failedDownloads.isEmpty {
+                Button("Retry failed", action: retryDownloads)
+                    .disabled(run != nil)
             }
         }
         .padding(.horizontal, 18)
@@ -756,6 +765,7 @@ struct SeriesView: View {
     private func chapterMenu(jumpToLastRead: (() -> Void)?) -> some View {
         Menu {
             Section("Chapter Actions") {
+                Button(action: onTrack) { Label("Track Series", systemImage: "link") }
                 let reading = readingChapters
                 if let latest = reading.first, reading.count > 1, latest.id != progress?.chapter.id {
                     Button {
@@ -770,7 +780,7 @@ struct SeriesView: View {
                     } label: {
                         Label("Download Next Unread", systemImage: "arrow.down.circle")
                     }
-                    .disabled(run != nil)
+                    .disabled(isQueued(chapter))
                 }
                 if let jumpToLastRead { Button("Jump to Last Read", action: jumpToLastRead) }
             }
@@ -972,10 +982,12 @@ struct SeriesView: View {
                 .imageScale(.small)
                 .frame(width: 24)
                 .help("Saved for offline reading")
+                .accessibilityLabel("Ready offline")
         } else if run?.chapterURL == chapter.url {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
+                    .accessibilityLabel("Downloading")
                 if let job = run?.job {
                     Button {
                         stopDownload(job)
@@ -988,19 +1000,26 @@ struct SeriesView: View {
                     .help("Stop downloading this chapter")
                 }
             }
+        } else if isQueued(chapter) {
+            Image(systemName: "clock")
+                .frame(width: 24)
+                .foregroundStyle(.secondary)
+                .help("Queued for download")
+                .accessibilityLabel("Queued for download")
         } else {
+            let failed = failedDownloads.contains { $0.id == chapter.id }
             Button {
                 startDownload(chapter)
             } label: {
-                Image(systemName: "arrow.down.circle")
-                    .foregroundStyle(.tertiary)
+                Image(systemName: failed ? "exclamationmark.circle" : "arrow.down.circle")
+                    .foregroundStyle(failed ? Color.orange : Color.secondary)
                     .imageScale(.small)
                     .contentShape(Circle())
                     .frame(width: 24, height: 24)
             }
             .buttonStyle(.plain)
-            .disabled(run != nil)
-            .help("Download this chapter")
+            .help(failed ? "Retry failed download" : "Download this chapter")
+            .accessibilityLabel(failed ? "Retry failed download" : "Download this chapter")
         }
     }
 
@@ -1095,7 +1114,23 @@ struct SeriesView: View {
     }
 
     private func startDownload(_ chapter: Chapter) {
-        guard run == nil, !savedChapters.contains(chapter.url) else { return }
+        guard run?.chapterURL != chapter.url, !isQueued(chapter), !savedChapters.contains(chapter.url) else { return }
+        failedDownloads.removeAll { $0.id == chapter.id }
+        queuedDownloads.append(chapter)
+        startNextDownload()
+    }
+
+    private func isQueued(_ chapter: Chapter) -> Bool {
+        queuedDownloads.contains { $0.id == chapter.id }
+    }
+
+    private func retryDownloads() {
+        for chapter in failedDownloads { startDownload(chapter) }
+    }
+
+    private func startNextDownload() {
+        guard run == nil, !queuedDownloads.isEmpty else { return }
+        let chapter = queuedDownloads.removeFirst()
         downloadFailure = nil
         downloadNote = "Starting download…"
         run = DownloadRun(chapterURL: chapter.url)
@@ -1107,23 +1142,28 @@ struct SeriesView: View {
                     try Core.startDownload(sourceID: sourceID, manga: manga, chapters: [chapter])
                 }.value
                 run?.job = started
-                await watch(started)
+                await watch(started, chapter: chapter)
             } catch {
+                failedDownloads.append(chapter)
                 downloadFailure = error.localizedDescription
                 downloadNote = nil
                 run = nil
             }
+            startNextDownload()
         }
     }
 
-    private func watch(_ handle: UInt64) async {
+    private func watch(_ handle: UInt64, chapter: Chapter) async {
         while run?.job == handle {
             try? await Task.sleep(for: .milliseconds(400))
             let polled = try? await Task.detached(priority: .utility) {
                 try Core.downloadStatus(job: handle)
             }.value
             guard let status = polled else {
+                Core.cancelDownload(job: handle)
                 Core.releaseDownload(job: handle)
+                failedDownloads.append(chapter)
+                downloadFailure = "Couldn’t check the download."
                 run = nil
                 break
             }
@@ -1132,6 +1172,7 @@ struct SeriesView: View {
             if run?.cancelled == true {
                 downloadNote = "Download cancelled"
             } else if let failure = status.error {
+                failedDownloads.append(chapter)
                 downloadFailure = failure
                 downloadNote = nil
             }

@@ -9,12 +9,15 @@ installed and launched on a physical iPhone; full device testing is still pendin
 ## Build and run
 
 ```sh
-cargo build -p rustga-ffi
-swift build --package-path apple
-./apple/.build/debug/Rustga
+./apple/run-macos.sh
 ```
 
-The package links `../target/debug/librustga_core.a`, so build the core first.
+The script builds the Rust core and the SwiftUI app, wraps it in a signed
+`apple/.build/Rustga.app`, registers it with LaunchServices, and runs it. Run the
+app in its bundle rather than as a bare `.build/debug/Rustga`: the bundle is what
+lets macOS deliver the `rustga-tracking:` callback used by MangaBaka sign-in, and
+the same bundle identifier keeps the Keychain account stable. The package links
+`../target/debug/librustga_core.a`, so the core builds first.
 
 ## iPhone and simulator
 

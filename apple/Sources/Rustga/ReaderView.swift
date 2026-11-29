@@ -234,6 +234,14 @@ struct ReaderView: View {
         return chapters[index - 1]
     }
 
+    private var previousChapter: Chapter? {
+        guard let index = chapters.firstIndex(where: { $0.id == chapter.id }),
+              index + 1 < chapters.count else { return nil }
+        return chapters[index + 1]
+    }
+
+    @State private var showChapters = false
+
     var body: some View {
         ZStack(alignment: .top) {
             content
@@ -260,6 +268,28 @@ struct ReaderView: View {
             .zIndex(2)
         }
         .task(id: chapter.id) { await load() }
+        .sheet(isPresented: $showChapters) {
+            NavigationStack {
+                List(chapters) { item in
+                    Button {
+                        showChapters = false
+                        open(item)
+                    } label: {
+                        HStack {
+                            Text(item.name.isEmpty ? "Chapter" : item.name)
+                            Spacer()
+                            if item.id == chapter.id { Text("Current").foregroundStyle(.secondary) }
+                        }
+                    }
+                    .disabled(item.id == chapter.id)
+                }
+                .navigationTitle("Chapters")
+                .toolbar { Button("Done") { showChapters = false } }
+            }
+            #if os(macOS)
+            .frame(minWidth: 360, minHeight: 420)
+            #endif
+        }
         .onDisappear { saveScrollProgress() }
     }
 
@@ -467,7 +497,7 @@ struct ReaderView: View {
     }
 
     private func open(_ next: Chapter) {
-        guard !advancing else { return }
+        guard !advancing, next.id != chapter.id else { return }
         advancing = true
         scrollTravel = 0
         if preparedPages[next.id] == nil && !pages.isEmpty {
@@ -488,17 +518,33 @@ struct ReaderView: View {
     private var header: some View {
         HStack(spacing: 12) {
             Button(action: onBack) {
-                Image(systemName: "chevron.left")
+                Image(systemName: "xmark")
                     .font(.body.weight(.semibold))
             }
             .buttonStyle(.glass)
             .help("Back to chapters")
+            .accessibilityLabel("Back to chapters")
 
-            Text(chapter.name.isEmpty ? "Chapter" : chapter.name)
+            Button { showChapters = true } label: {
+                HStack(spacing: 4) {
+                    Text(chapter.name.isEmpty ? "Chapter" : chapter.name).lineLimit(1)
+                    Image(systemName: "chevron.down").font(.caption)
+                }
                 .font(.headline)
-                .lineLimit(1)
+            }
+            .buttonStyle(.plain)
+            .disabled(advancing || chapters.isEmpty)
+            .accessibilityHint("Opens the chapter picker")
 
             Spacer()
+
+            if let previous = previousChapter {
+                Button { open(previous) } label: { Image(systemName: "chevron.left") }
+                    .buttonStyle(.glass)
+                    .disabled(advancing)
+                    .accessibilityLabel("Previous chapter")
+                    .help("Previous chapter")
+            }
 
             if let next = nextChapter {
                 Button { open(next) } label: {

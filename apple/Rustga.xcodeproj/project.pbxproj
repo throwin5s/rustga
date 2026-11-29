@@ -13,6 +13,7 @@
 		A00000000000000000000023 /* DownloadsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000013 /* DownloadsView.swift */; };
 		A00000000000000000000024 /* ReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000014 /* ReaderView.swift */; };
 		A00000000000000000000025 /* SeriesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000015 /* SeriesView.swift */; };
+		A00000000000000000000026 /* Tracking.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000016 /* Tracking.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -23,6 +24,7 @@
 		A00000000000000000000013 /* DownloadsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadsView.swift; sourceTree = "<group>"; };
 		A00000000000000000000014 /* ReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderView.swift; sourceTree = "<group>"; };
 		A00000000000000000000015 /* SeriesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SeriesView.swift; sourceTree = "<group>"; };
+		A00000000000000000000016 /* Tracking.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tracking.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -61,6 +63,7 @@
 				A00000000000000000000013 /* DownloadsView.swift */,
 				A00000000000000000000014 /* ReaderView.swift */,
 				A00000000000000000000015 /* SeriesView.swift */,
+				A00000000000000000000016 /* Tracking.swift */,
 			);
 			path = Sources/Rustga;
 			sourceTree = "<group>";
@@ -139,6 +142,7 @@
 				A00000000000000000000023 /* DownloadsView.swift in Sources */,
 				A00000000000000000000024 /* ReaderView.swift in Sources */,
 				A00000000000000000000025 /* SeriesView.swift in Sources */,
+				A00000000000000000000026 /* Tracking.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -165,6 +169,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = TrackingInfo.plist;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -201,6 +206,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = TrackingInfo.plist;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
