@@ -3,11 +3,16 @@
 //! Browse-only source. Comix renders its catalogue feeds and series metadata
 //! into a `script#initial-data` JSON block on every page, so listings and
 //! details need no special client. Search, chapter lists and page images come
-//! from `/api/v1`, which rejects unsigned clients (`missing_token`) and signs
-//! each request with a token that changes with every site build; chapter
-//! responses are also encrypted. Reimplementing that would break silently as
-//! soon as comix.to ships, so this source reads only the public pages and lets
-//! the host open a title on comix.to for chapters, like Comick.
+//! from `/api/v1`. Reading there is possible in principle — the Mihon extension
+//! shows how: the per-build signing key is exported by `apicore-*.js` (reach it
+//! through the `main-*.js` import), requests are signed with SHA-256 over a
+//! canonical query using the key's two IVs, encrypted bodies (`x-enc: 2`) are a
+//! rotating XOR mask, and pages can arrive XOR-encoded or tile-shuffled. But the
+//! site answers `captcha_required` (a Turnstile challenge at `/@waf/challenge`)
+//! as soon as the API is used without a `waf_pass` cookie, and that check needs
+//! a real browser. Until the host can open a WebView, pass the challenge and
+//! share the cookie, this source stays on the public pages and lets the host
+//! open a title on comix.to for chapters, like Comick.
 //!
 //! Endpoints in use:
 //!
