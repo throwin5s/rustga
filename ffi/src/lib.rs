@@ -40,6 +40,7 @@ struct SourceRow {
     id: u64,
     name: String,
     lang: String,
+    base_url: String,
     browse_only: bool,
 }
 
@@ -89,6 +90,7 @@ fn sources() -> Vec<SourceRow> {
                 id: info.id,
                 name: info.name.clone(),
                 lang: info.lang.clone(),
+                base_url: info.base_url.clone(),
                 browse_only: source.browse_only(),
             }
         })
@@ -102,10 +104,14 @@ fn popular(source_id: u64, page: i64) -> Result<Vec<Manga>, String> {
         .map_err(|error| error.to_string())
 }
 
-fn sections(source_id: u64) -> Result<Vec<rustga::models::MangaSection>, String> {
+fn sections(source_id: u64, window: u64) -> Result<Vec<rustga::models::MangaSection>, String> {
     source_of(source_id)?
-        .sections()
+        .sections_at(usize::try_from(window).unwrap_or(0))
         .map_err(|error| error.to_string())
+}
+
+fn windows(source_id: u64) -> Result<Vec<String>, String> {
+    Ok(source_of(source_id)?.windows())
 }
 
 fn search(source_id: u64, query: &str, page: i64) -> Result<Vec<Manga>, String> {
@@ -303,6 +309,19 @@ pub extern "C" fn rustga_sources_json() -> *mut c_char {
     into_c_string(reply_of(Ok(sources())))
 }
 
+/// Points the challenge solver at a FlareSolverr-compatible endpoint, or clears
+/// it with an empty or NULL endpoint. `key` is sent as a bearer token and may be
+/// NULL.
+///
+/// # Safety
+/// Both strings must be valid null-terminated strings; `key` may be NULL.
+#[no_mangle]
+pub unsafe extern "C" fn rustga_set_solver(endpoint: *const c_char, key: *const c_char) {
+    let endpoint = string_arg(endpoint);
+    let key = string_arg(key);
+    let _ = rustga::http::set_solver(endpoint.as_deref(), key.as_deref());
+}
+
 /// Hands a source the cookies and user agent the host's browser collected for
 /// its site, such as a challenge pass. Ignored by sources that need none.
 ///
@@ -365,10 +384,18 @@ fn reqwest_url_https(base: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Named homepage shelves for a source, if it publishes any.
+/// Time windows a source's shelves can be read over, in display order and
+/// labelled as the site labels them (`7d`). Empty for one fixed window.
 #[no_mangle]
-pub extern "C" fn rustga_sections_json(source_id: u64) -> *mut c_char {
-    into_c_string(reply_of(sections(source_id)))
+pub extern "C" fn rustga_windows_json(source_id: u64) -> *mut c_char {
+    into_c_string(reply_of(windows(source_id)))
+}
+
+/// Named homepage shelves for a source, if it publishes any. `window` indexes
+/// [`rustga_windows_json`] and 0 is the default.
+#[no_mangle]
+pub extern "C" fn rustga_sections_json(source_id: u64, window: u64) -> *mut c_char {
+    into_c_string(reply_of(sections(source_id, window)))
 }
 
 /// Popular listing for a source, same envelope as [`rustga_search_json`].

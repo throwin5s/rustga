@@ -14,6 +14,7 @@
 		A00000000000000000000024 /* ReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000014 /* ReaderView.swift */; };
 		A00000000000000000000025 /* SeriesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000015 /* SeriesView.swift */; };
 		A00000000000000000000026 /* Tracking.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000016 /* Tracking.swift */; };
+		A00000000000000000000027 /* Stats.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000017 /* Stats.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -25,6 +26,7 @@
 		A00000000000000000000014 /* ReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderView.swift; sourceTree = "<group>"; };
 		A00000000000000000000015 /* SeriesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SeriesView.swift; sourceTree = "<group>"; };
 		A00000000000000000000016 /* Tracking.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tracking.swift; sourceTree = "<group>"; };
+		A00000000000000000000017 /* Stats.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Stats.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -64,6 +66,7 @@
 				A00000000000000000000014 /* ReaderView.swift */,
 				A00000000000000000000015 /* SeriesView.swift */,
 				A00000000000000000000016 /* Tracking.swift */,
+				A00000000000000000000017 /* Stats.swift */,
 			);
 			path = Sources/Rustga;
 			sourceTree = "<group>";
@@ -143,6 +146,7 @@
 				A00000000000000000000024 /* ReaderView.swift in Sources */,
 				A00000000000000000000025 /* SeriesView.swift in Sources */,
 				A00000000000000000000026 /* Tracking.swift in Sources */,
+				A00000000000000000000027 /* Stats.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

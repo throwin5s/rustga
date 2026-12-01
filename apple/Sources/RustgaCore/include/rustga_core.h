@@ -15,7 +15,8 @@ typedef struct {
     char *error;
 } RustgaBuffer;
 
-/// JSON array of the compiled-in sources: [{ "id", "name", "lang", "browse_only" }].
+/// JSON array of the compiled-in sources:
+/// [{ "id", "name", "lang", "base_url", "browse_only" }].
 /// Returns a string owned by the caller; free it with rustga_string_free.
 char *rustga_sources_json(void);
 
@@ -23,9 +24,19 @@ char *rustga_sources_json(void);
 /// produced. `user_agent` may be NULL.
 void rustga_set_source_pass(uint64_t source_id, const char *cookie, const char *user_agent);
 
-/// Named homepage shelves, if the source publishes any. Same reply shape as
+/// Points every source at a FlareSolverr-compatible challenge service, or clears
+/// it with an empty or NULL endpoint. `key` may be NULL.
+void rustga_set_solver(const char *endpoint, const char *key);
+
+/// Time windows the shelves can be read over, in display order and labelled
+/// as the site labels them ("7d"). Same reply shape, with data as [String];
+/// empty for a source with one fixed window.
+char *rustga_windows_json(uint64_t source_id);
+
+/// Named homepage shelves, if the source publishes any. `window` indexes
+/// rustga_windows_json and 0 is the default. Same reply shape as
 /// rustga_search_json, with data as [{ "title", "mangas" }].
-char *rustga_sections_json(uint64_t source_id);
+char *rustga_sections_json(uint64_t source_id, uint64_t window);
 
 /// JSON reply { "ok": true, "data": [...] } or { "ok": false, "error": "..." }.
 /// Blocks on the network. Returns a string owned by the caller.

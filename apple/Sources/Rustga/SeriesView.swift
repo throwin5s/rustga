@@ -53,11 +53,16 @@ struct SeriesView: View {
     /// On macOS the cover is the shared element between the grid and this page.
     let hero: Namespace.ID?
     let progress: ReadingProgress?
+    /// Marks one chapter read or unread; the host keeps that in the history.
+    let onReadState: (Chapter, Bool) -> Void
     let onTrack: () -> Void
     let onOpen: (Chapter, [Chapter]) -> Void
     let onBack: () -> Void
     let siteCheckVersion: Int
     let onSiteCheck: () -> Void
+    /// Called when a load is refused for a site check, so the host can try the
+    /// check off screen before asking the user to open it.
+    let onCheckNeeded: (String) -> Void
 
     @State private var detail: Manga?
     @State private var chapters: [Chapter] = []
@@ -80,6 +85,9 @@ struct SeriesView: View {
     #endif
 
     @State private var savedChapters: Set<String> = []
+    /// Reading time lives in one store, shared with the stats screen, so this
+    /// page follows a session that ends while it is open.
+    @ObservedObject private var stats = ReadingStats.shared
     @State private var run: DownloadRun?
     @State private var queuedDownloads: [Chapter] = []
     @State private var failedDownloads: [Chapter] = []
@@ -98,8 +106,10 @@ struct SeriesView: View {
         sourceID: UInt64,
         hero: Namespace.ID? = nil,
         progress: ReadingProgress?,
+        onReadState: @escaping (Chapter, Bool) -> Void,
         siteCheckVersion: Int = 0,
         onSiteCheck: @escaping () -> Void = {},
+        onCheckNeeded: @escaping (String) -> Void = { _ in },
         onTrack: @escaping () -> Void,
         onOpen: @escaping (Chapter, [Chapter]) -> Void,
         onBack: @escaping () -> Void
@@ -108,11 +118,13 @@ struct SeriesView: View {
         self.sourceID = sourceID
         self.hero = hero
         self.progress = progress
+        self.onReadState = onReadState
         self.onTrack = onTrack
         self.onOpen = onOpen
         self.onBack = onBack
         self.siteCheckVersion = siteCheckVersion
         self.onSiteCheck = onSiteCheck
+        self.onCheckNeeded = onCheckNeeded
     }
 
     private var shown: Manga { detail ?? manga }
@@ -406,6 +418,7 @@ struct SeriesView: View {
             }
 
             readingAction
+            readProgressLine
             tags
 
             if let description = shown.description, !description.isEmpty {
@@ -440,6 +453,7 @@ struct SeriesView: View {
 
                 mobileMetadata
                 readingAction
+                readProgressLine
                 tags
             }
             .frame(maxWidth: .infinity)
@@ -736,7 +750,7 @@ struct SeriesView: View {
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                     if message.contains("browser check") {
-                        Button("Open Comix check") { onSiteCheck() }
+                        Button("Open site check") { onSiteCheck() }
                             .buttonStyle(.borderedProminent)
                     }
                 }
@@ -770,7 +784,8 @@ struct SeriesView: View {
             ForEach(visible) { chapter in
                 row(chapter, reading: reading,
                     alternates: chapter.number.flatMap { extras[$0] } ?? [],
-                    isLastRead: chapter.id == lastReadID)
+                    isLastRead: chapter.id == lastReadID,
+                    isRead: hasRead(chapter))
                     .id(chapter.id)
                 Divider()
                     .padding(.leading, 20)
@@ -870,8 +885,26 @@ struct SeriesView: View {
         #endif
     }
 
-    private func row(_ chapter: Chapter, reading: [Chapter], alternates: [Chapter], isLastRead: Bool) -> some View {
-        HStack(spacing: 8) {
+    private func row(_ chapter: Chapter, reading: [Chapter], alternates: [Chapter], isLastRead: Bool,
+                     isRead: Bool) -> some View {
+        HStack(spacing: 10) {
+            // The read mark has a button of its own, so a chapter can be
+            // marked without opening it. It is the fastest way to clear a
+            // backlog, and the check stays visible on the row.
+            Button {
+                onReadState(chapter, !isRead)
+            } label: {
+                Image(systemName: isRead ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 19))
+                    .foregroundStyle(.secondary)
+                    .opacity(isRead ? 1 : 0.45)
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(isRead ? "Mark as unread" : "Mark as read")
+            .accessibilityLabel(isRead ? "Read chapter. Mark as unread" : "Unread chapter. Mark as read")
+
             Button {
                 onOpen(chapter, reading)
             } label: {
@@ -880,6 +913,9 @@ struct SeriesView: View {
                         Text(chapterTitle(chapter))
                             .font(.system(size: 16))
                             .lineLimit(1)
+                            // A read chapter greys out so the list shows
+                            // where reading got to at a glance.
+                            .foregroundStyle(isRead ? Color.secondary : Color.primary)
                         if isLastRead {
                             Text("Last read").font(.caption.weight(.semibold)).foregroundStyle(.tint)
                         }
@@ -890,6 +926,7 @@ struct SeriesView: View {
                             .font(.system(size: 14))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .opacity(isRead ? 0.65 : 1)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -924,6 +961,37 @@ struct SeriesView: View {
         .padding(.horizontal, 20)
         .padding(.vertical, 8)
         .background(isLastRead ? Color.accentColor.opacity(0.10) : .clear)
+        // The same action, for a long press or a right click.
+        .contextMenu {
+            Button(isRead ? "Mark as Unread" : "Mark as Read") {
+                onReadState(chapter, !isRead)
+            }
+        }
+    }
+
+    /// Reading time for this series and how much of it has been read, shown
+    /// under the reading button.
+    @ViewBuilder
+    private var readProgressLine: some View {
+        let list = hideDuplicates ? Self.preferredReleases(chapters) : chapters
+        let read = list.filter { hasRead($0) }.count
+        let seconds = stats.lifetime(of: bookmark.id)
+        let line = Self.readProgressLine(seconds: seconds, read: read, total: list.count)
+        if let line {
+            Label(line, systemImage: "clock")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityElement(children: .combine)
+        }
+    }
+
+    private static func readProgressLine(seconds: Double, read: Int, total: Int) -> String? {
+        var parts: [String] = []
+        if seconds > 0 { parts.append("\(ReadingStats.duration(seconds)) read") }
+        if total > 0, read > 0 {
+            parts.append(read == total ? "All \(total) chapters read" : "\(read) of \(total) chapters read")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private func alternateLabel(_ chapter: Chapter) -> String {
@@ -1097,6 +1165,9 @@ struct SeriesView: View {
             loading = false
             if chapters.isEmpty {
                 message = error.localizedDescription
+                if let message, message.contains("browser check") {
+                    onCheckNeeded(message)
+                }
             } else {
                 downloadFailure = "Refresh failed: \(error.localizedDescription)"
             }

@@ -46,6 +46,35 @@ actor PageCache {
     }
 }
 
+/// A page decoded at its own height is tens of megabytes rather than a
+/// thumbnail, so only a few are decoded at once and the rest wait their turn.
+/// Without that, the look-ahead alone would hold a chapter's worth of full-size
+/// webtoon strips in memory together.
+private actor DecodeSlots {
+    static let shared = DecodeSlots()
+
+    private static let limit = 4
+    private var active = 0
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        if active < Self.limit {
+            active += 1
+            return
+        }
+        await withCheckedContinuation { waiting.append($0) }
+    }
+
+    /// Hands the slot to the next waiter, or gives it back when none waits.
+    func release() {
+        if waiting.isEmpty {
+            active = max(active - 1, 0)
+        } else {
+            waiting.removeFirst().resume()
+        }
+    }
+}
+
 private enum PageImageError: LocalizedError {
     case notAnImage
 
@@ -53,18 +82,47 @@ private enum PageImageError: LocalizedError {
 }
 
 private enum PageDecoder {
-    nonisolated static func downsample(_ data: Data, maxPixel: Int = 1600) -> CGImage? {
+    /// A page is scaled down by its width, never by its long edge. A webtoon
+    /// page is one tall strip (800 × 13 000 in this reader's page cache), so a
+    /// cap on the long edge left a 98-pixel-wide picture that the reader then
+    /// stretched across the window. `maxPixels` bounds one page's memory
+    /// instead of its height, and nothing is scaled up past the file's size.
+    nonisolated static func downsample(
+        _ data: Data,
+        maxWidth: Int = 1600,
+        maxPixels: Int = 12_000_000
+    ) -> CGImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceThumbnailMaxPixelSize: thumbnailLimit(source, width: maxWidth, pixels: maxPixels),
             kCGImageSourceShouldCacheImmediately: true,
         ]
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             return nil
         }
         return normalized(image)
+    }
+
+    /// The box to fit a page into. ImageIO caps the thumbnail's *long* edge, so
+    /// the longer of the two sides the page should end up with is what has to
+    /// be handed over for the width to be the side that limits it.
+    nonisolated private static func thumbnailLimit(
+        _ source: CGImageSource,
+        width maxWidth: Int,
+        pixels maxPixels: Int
+    ) -> Int {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+              width > 0, height > 0 else { return maxWidth }
+        var scale = min(1, Double(maxWidth) / width)
+        let budget = Double(maxPixels) / (width * height)
+        if scale * scale > budget {
+            scale = budget.squareRoot()
+        }
+        return max(1, Int((max(width, height) * scale).rounded()))
     }
 
     /// Page files come from many different scanlation tools. Drawing each one
@@ -154,13 +212,23 @@ final class PageImages {
                 }
             }
 
-            let data = try await PageCache.shared.data(sourceID: sourceID, page: page)
-            try Task.checkCancellation()
-            let decoded = await Task.detached(priority: .userInitiated) {
-                PageDecoder.downsample(data)
-            }.value
-            try Task.checkCancellation()
-            guard let decoded else { throw PageImageError.notAnImage }
+            await DecodeSlots.shared.acquire()
+            let decoded: CGImage
+            do {
+                try Task.checkCancellation()
+                let data = try await PageCache.shared.data(sourceID: sourceID, page: page)
+                try Task.checkCancellation()
+                let image = await Task.detached(priority: .userInitiated) {
+                    PageDecoder.downsample(data)
+                }.value
+                try Task.checkCancellation()
+                guard let image else { throw PageImageError.notAnImage }
+                decoded = image
+            } catch {
+                await DecodeSlots.shared.release()
+                throw error
+            }
+            await DecodeSlots.shared.release()
             self?.images.setObject(decoded, forKey: key as NSString, cost: decoded.bytesPerRow * decoded.height)
             return decoded
         }
@@ -176,12 +244,21 @@ final class PageImages {
 /// Vertical reader: page images fetched one at a time through the byte buffer.
 struct ReaderView: View {
     let sourceID: UInt64
+    /// The series this chapter belongs to, by its `SavedManga` id, so the time
+    /// that is read here is credited to that series.
+    let mangaKey: String
+    let mangaTitle: String
     /// The series' chapters in reading order, newest first.
     let chapters: [Chapter]
     let onBack: () -> Void
     let onProgress: (Chapter, Int, Bool) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    /// The clock and battery row, hidden here when the user asks for it in the
+    /// reader or across the app.
+    @AppStorage("hideStatusBarInReader") private var hideStatusBarInReader = false
+    @AppStorage("hideStatusBarInApp") private var hideStatusBarInApp = false
     @State private var chapter: Chapter
     /// The chapter whose pages are actually in the scroll view. It trails
     /// `chapter` while the next chapter is being fetched.
@@ -215,9 +292,12 @@ struct ReaderView: View {
     /// The next chapter failed to open; the current pages stay readable.
     @State private var nextFailure: String?
 
-    init(chapter: Chapter, sourceID: UInt64, chapters: [Chapter], resume: ReadingProgress?,
+    init(chapter: Chapter, sourceID: UInt64, mangaKey: String, mangaTitle: String,
+         chapters: [Chapter], resume: ReadingProgress?,
          onProgress: @escaping (Chapter, Int, Bool) -> Void, onBack: @escaping () -> Void) {
         self.sourceID = sourceID
+        self.mangaKey = mangaKey
+        self.mangaTitle = mangaTitle
         self.chapters = chapters
         self.onBack = onBack
         self.onProgress = onProgress
@@ -290,7 +370,22 @@ struct ReaderView: View {
             .frame(minWidth: 360, minHeight: 420)
             #endif
         }
-        .onDisappear { saveScrollProgress() }
+        .onAppear { ReadingStats.shared.start(manga: mangaKey, title: mangaTitle) }
+        .onDisappear {
+            saveScrollProgress()
+            ReadingStats.shared.stop()
+        }
+        // The reader covers the screen, so it hides the status bar row itself
+        // instead of relying on the app behind it.
+        .hidesStatusBar(hideStatusBarInReader || hideStatusBarInApp)
+        // Leaving the app stops the clock; coming back starts it again.
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                ReadingStats.shared.start(manga: mangaKey, title: mangaTitle)
+            } else {
+                ReadingStats.shared.stop()
+            }
+        }
     }
 
     @ViewBuilder
@@ -366,6 +461,9 @@ struct ReaderView: View {
     }
 
     private func saveScrollProgress() {
+        // A page turn is what meters the session: the time every page is read
+        // is credited here, without a timer running in between.
+        ReadingStats.shared.checkpoint()
         guard let id = pendingPage else { return }
         pendingPage = nil
         guard let page = pages.first(where: { $0.id == id }) else { return }
@@ -664,8 +762,8 @@ private struct ReadyReaderPage: PreferenceKey {
     }
 }
 
-/// One page: bytes from the core, decoded at a bounded size so a long chapter
-/// cannot hold every page at full resolution.
+/// One page: bytes from the core, decoded at the width the reader shows it at
+/// (and never past a page's pixel budget), so a long chapter stays in memory.
 private struct PageImage: View {
     let sourceID: UInt64
     let page: Page
@@ -683,6 +781,12 @@ private struct PageImage: View {
                 Image(decorative: image, scale: 1)
                     .resizable()
                     .scaledToFit()
+                    // A page is drawn no wider than its own pixel width, in
+                    // points: the size a browser gives the same file. The
+                    // window is wider than the artwork on a desktop, and
+                    // filling it blew a webtoon strip up until its line work
+                    // went soft and the panel felt zoomed in.
+                    .frame(maxWidth: CGFloat(image.width))
                     .transition(.opacity)
             } else if let failed {
                 VStack(spacing: 8) {

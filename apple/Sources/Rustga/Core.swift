@@ -5,11 +5,14 @@ struct SourceRow: Decodable, Identifiable, Hashable {
     let id: UInt64
     let name: String
     let lang: String
+    /// The site's root, which is the page a site check is run on.
+    let baseUrl: String
     /// The source serves listings only; open its titles on the website.
     let browseOnly: Bool
 
     enum CodingKeys: String, CodingKey {
         case id, name, lang
+        case baseUrl = "base_url"
         case browseOnly = "browse_only"
     }
 }
@@ -193,15 +196,31 @@ enum Core {
         }
     }
 
+    /// Points every source at a FlareSolverr-compatible challenge service, or
+    /// clears it with an empty endpoint.
+    static func setSolver(endpoint: String, key: String) {
+        endpoint.withCString { url in
+            key.withCString { token in
+                rustga_set_solver(url, token)
+            }
+        }
+    }
+
     /// Blocks; call from a background task.
     static func popular(sourceID: UInt64, page: Int64 = 1) throws -> [Manga] {
         try decode(rustga_popular_json(sourceID, page))
     }
 
     /// Named homepage shelves; empty for sources that publish a single feed.
-    /// Blocks; call from a background task.
-    static func sections(sourceID: UInt64) throws -> [MangaSection] {
-        try decode(rustga_sections_json(sourceID))
+    /// `window` indexes `windows(sourceID:)`. Blocks; call from a background task.
+    static func sections(sourceID: UInt64, window: Int = 0) throws -> [MangaSection] {
+        try decode(rustga_sections_json(sourceID, UInt64(max(0, window))))
+    }
+
+    /// Ranked time windows the shelves can be read over, labelled as the site
+    /// labels them; empty for a source with one fixed window.
+    static func windows(sourceID: UInt64) throws -> [String] {
+        try decode(rustga_windows_json(sourceID))
     }
 
     /// Blocks; call from a background task.

@@ -95,6 +95,7 @@ private enum HomeTab: String, CaseIterable, Identifiable {
     case library = "Library"
     case downloads = "Downloads"
     case discover = "Discover"
+    case stats = "Stats"
     #if os(iOS)
     case settings = "Settings"
     #endif
@@ -107,6 +108,7 @@ private enum HomeTab: String, CaseIterable, Identifiable {
         case .library: return "books.vertical"
         case .downloads: return "arrow.down.circle"
         case .discover: return "binoculars"
+        case .stats: return "chart.bar.xaxis"
         #if os(iOS)
         case .settings: return "gearshape"
         #endif
@@ -200,6 +202,10 @@ struct ContentView: View {
     @State private var query = ""
     @State private var results: [Manga] = []
     @State private var sections: [MangaSection] = []
+    /// The ranked windows the selected source reads its shelves over, as its
+    /// site labels them (`7d`), and the one showing.
+    @State private var windows: [String] = []
+    @AppStorage("comickWindow") private var windowIndex = 0
     @State private var activeQuery: String?
     @State private var failure: String?
     @State private var busy = false
@@ -235,6 +241,15 @@ struct ContentView: View {
     @AppStorage("libraryRecentlyUpdated") private var libraryRecentlyUpdated = false
     @State private var libraryChapters: [String: [Chapter]] = [:]
     @AppStorage("seriesCoverArtTheme") private var seriesCoverArtTheme = false
+    /// The clock, battery and signal row at the top of an iPhone screen.
+    @AppStorage("hideStatusBarInReader") private var hideStatusBarInReader = false
+    @AppStorage("hideStatusBarInApp") private var hideStatusBarInApp = false
+    /// A FlareSolverr-compatible service the core reaches for a site check,
+    /// when the user runs one; empty means the app's own WebView passes it.
+    @AppStorage("solverEndpoint") private var solverEndpoint = ""
+    @AppStorage("solverKey") private var solverKey = ""
+    /// A site check running in a WebView the user does not see.
+    @State private var siteCheck: SiteCheckProbe?
 
     private struct ReadSession: Identifiable {
         let sourceID: UInt64
@@ -267,6 +282,7 @@ struct ContentView: View {
         if showLibraryTab { tabs.append(.library) }
         if showDownloadsTab { tabs.append(.downloads) }
         if showDiscoverTab { tabs.append(.discover) }
+        tabs.append(.stats)
         tabs.append(.settings)
         return tabs
     }
@@ -285,17 +301,21 @@ struct ContentView: View {
         Group {
             #if os(iOS)
             home
-                .fullScreenCover(item: $homeReader) { session in
-                    reader(session) { homeReader = nil }
-                }
                 .fullScreenCover(item: $series) { selected in
                     seriesPage(selected)
                         .navigationTransition(.zoom(sourceID: tab == .library
                             ? SavedManga(sourceID: seriesSourceID, manga: selected).id : selected.id, in: seriesZoom))
+                        // A cover is its own window as far as the status bar
+                        // is concerned, so the app-wide switch is repeated here.
+                        .hidesStatusBar(hideStatusBarInApp)
                         .fullScreenCover(item: $seriesReader) { session in
                             reader(session) { seriesReader = nil }
                                 .navigationTransition(.zoom(sourceID: session.chapter.id, in: readerZoom))
                         }
+                }
+                // The reader cover hides the row itself, from its own switches.
+                .fullScreenCover(item: $homeReader) { session in
+                    reader(session) { homeReader = nil }
                 }
             #else
             // Keep the grid mounted underneath the series page. That preserves
@@ -326,6 +346,9 @@ struct ContentView: View {
         #endif
         .animation(reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.86), value: series?.id)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: (seriesReader ?? homeReader)?.id)
+        // The whole app hides the status bar row when asked to; the reader has
+        // its own switch, since it covers the screen.
+        .hidesStatusBar(hideStatusBarInApp)
         .sheet(isPresented: $showSettings) {
             settings
                 .safeAreaInset(edge: .bottom) {
@@ -338,16 +361,43 @@ struct ContentView: View {
         }
         .sheet(item: $browserLink) { link in
             InAppBrowser(url: link.url) { pass, userAgent in
-                UserDefaults.standard.set(userAgent, forKey: "comixWebViewUA")
-                Core.setSitePass(sourceID: seriesSourceID, cookie: pass, userAgent: userAgent)
+                rememberSitePass(
+                    sourceID: link.sourceID ?? seriesSourceID,
+                    cookie: pass,
+                    userAgent: userAgent
+                )
                 siteCheckVersion += 1
             }
         }
         .task {
             loadSources()
             restoreSitePass()
+            applySolver()
         }
         .onChange(of: selection) { _, _ in load() }
+        // The window is shared with the Discover tab's Comick shelves, so a
+        // change there re-ranks this one too instead of leaving it stale.
+        .onChange(of: windowIndex) { _, _ in
+            guard activeQuery == nil else { return }
+            load()
+        }
+        .onChange(of: solverEndpoint) { _, _ in applySolver() }
+        .onChange(of: solverKey) { _, _ in applySolver() }
+        // A check just passed unlocks the grid that was refused for it.
+        .onChange(of: siteCheckVersion) { _, _ in
+            guard failure != nil else { return }
+            retry()
+        }
+        // A pixel of WebView, so the check's page runs while the grid stays.
+        .background {
+            if let siteCheck {
+                InAppWebView(webView: siteCheck.webView)
+                    .frame(width: 1, height: 1)
+                    .opacity(0.01)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
     }
 
     private var settings: some View {
@@ -404,12 +454,44 @@ struct ContentView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             #endif
+            #if os(iOS)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Status bar")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .textCase(.uppercase)
+                Toggle("Hide while reading", isOn: $hideStatusBarInReader)
+                Toggle("Hide everywhere in the app", isOn: $hideStatusBarInApp)
+                Text("The clock, battery and signal row at the top of the screen. Reading still counts either way.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            #endif
             Picker("Series appearance", selection: $seriesCoverArtTheme) {
                 Text("Plain").tag(false)
                 Text("Cover Art").tag(true)
             }
             .pickerStyle(.menu)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Challenge solver")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .textCase(.uppercase)
+                TextField("http://host:8191", text: $solverEndpoint)
+                TextField("API key, if it needs one", text: $solverKey)
+                Text(solverValid
+                     ? "A FlareSolverr-compatible service the core asks for a site check. Empty leaves every check to this app's own browser."
+                     : "Enter the service's address, http://host:8191, or clear the field.")
+                    .font(.caption)
+                    .foregroundStyle(solverValid ? Color.secondary : Color.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
             Button("Clear reading history", role: .destructive) { showClearHistory = true }
+            Button("Clear reading stats", role: .destructive) { ReadingStats.shared.clear() }
+            Text("Reading time starts again from zero; downloaded chapters stay.")
+                .font(.caption).foregroundStyle(.secondary)
             Button("Clear cover and page cache") {
                 CoverCache.shared.clear()
                 PageImages.shared.clear()
@@ -451,6 +533,12 @@ struct ContentView: View {
                     tabLabel("Discover", icon: discoverIcon, item: .discover)
                 }
             }
+            Tab(value: .stats) {
+                StatsView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            } label: {
+                tabLabel("Stats", icon: HomeTab.stats.icon, item: .stats)
+            }
             Tab(value: .settings) {
                 settings
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -469,6 +557,9 @@ struct ContentView: View {
                 discoverView
             } else if tab == .library {
                 library
+            } else if tab == .stats {
+                StatsView()
+                    .padding(.top, 70)
             } else {
                 downloads
             }
@@ -588,6 +679,13 @@ struct ContentView: View {
     /// carry more than one ranking.
     private var shelves: some View {
         LazyVStack(alignment: .leading, spacing: 24) {
+            if windows.count > 1 {
+                WindowChips(windows: windows, selection: windowIndex) { index in
+                    // `.onChange(of: windowIndex)` reloads the shelves.
+                    windowIndex = index
+                }
+                .padding(.horizontal, 14)
+            }
             ForEach(sections) { section in
                 VStack(alignment: .leading, spacing: 10) {
                     Text(section.title)
@@ -617,11 +715,30 @@ struct ContentView: View {
         .padding(.bottom, 22)
     }
 
-    /// The Comix API wants a Turnstile pass. Its challenge page solves it in a
-    /// real WebView; the cookie is captured when that sheet closes.
-    private func openSiteCheck() {
-        guard let url = URL(string: "https://comix.to/@waf/challenge?return=/") else { return }
-        browserLink = BrowserLink(url: url)
+    /// A source whose site wants a browser check before it serves pages. Comix
+    /// has a page of its own for it; everywhere else the check lives on the
+    /// site's root. The cookie is captured when that sheet closes.
+    private func openSiteCheck(sourceID: UInt64) {
+        siteCheck?.stop()
+        siteCheck = nil
+        guard let source = sources.first(where: { $0.id == sourceID }) else { return }
+        let path = source.name == "Comix" ? "/@waf/challenge?return=/" : "/"
+        guard let url = URL(string: source.baseUrl + path) else { return }
+        browserLink = BrowserLink(url: url, sourceID: sourceID)
+    }
+
+    /// Tries the check off screen before bothering the user with a sheet: many
+    /// challenges resolve on their own in a real WebView, and only the ones
+    /// that wait for a person need the buttons.
+    private func probeSiteCheck(sourceID: UInt64) {
+        guard siteCheck == nil, browserLink == nil else { return }
+        guard let source = sources.first(where: { $0.id == sourceID }),
+              let url = URL(string: source.baseUrl) else { return }
+        siteCheck = SiteCheckProbe(url: url) { pass, userAgent in
+            rememberSitePass(sourceID: sourceID, cookie: pass, userAgent: userAgent)
+            siteCheck = nil
+            siteCheckVersion += 1
+        }
     }
 
 
@@ -650,8 +767,12 @@ struct ContentView: View {
             sourceID: sourceID,
             hero: hero,
             progress: progress,
+            onReadState: { chapter, read in
+                setRead(chapter, read: read, sourceID: sourceID, manga: manga)
+            },
             siteCheckVersion: siteCheckVersion,
-            onSiteCheck: { openSiteCheck() },
+            onSiteCheck: { openSiteCheck(sourceID: sourceID) },
+            onCheckNeeded: { _ in probeSiteCheck(sourceID: sourceID) },
             onTrack: { showSeriesTracking = true }
         ) { chapter, chapters in
             seriesReader = ReadSession(sourceID: sourceID, manga: manga, chapter: chapter, chapters: chapters,
@@ -756,8 +877,11 @@ struct ContentView: View {
     }
 
     private func reader(_ session: ReadSession, onBack: @escaping () -> Void) -> some View {
-        ReaderView(chapter: session.chapter, sourceID: session.sourceID, chapters: session.chapters,
-                   resume: session.resume) { chapter, pageIndex, finished in
+        let key = SavedManga(sourceID: session.sourceID, manga: session.manga).id
+        return ReaderView(chapter: session.chapter, sourceID: session.sourceID,
+                          mangaKey: key, mangaTitle: session.manga.title,
+                          chapters: session.chapters,
+                          resume: session.resume) { chapter, pageIndex, finished in
             var updated = history
             let previous = updated.first { $0.matches(sourceID: session.sourceID, manga: session.manga) }
             var completed = previous?.completedChapters
@@ -778,6 +902,34 @@ struct ContentView: View {
                               chapter: Double(String(number)) ?? 0)
             }
         } onBack: { onBack() }
+    }
+
+    /// Marks one chapter read or unread by hand from the series page. A series
+    /// with no history yet gets an entry at the end of the list, so marking an
+    /// old chapter does not push it into Continue Reading.
+    private func setRead(_ chapter: Chapter, read: Bool, sourceID: UInt64, manga: Manga) {
+        var updated = history
+        let previous = updated.first { $0.matches(sourceID: sourceID, manga: manga) }
+        var keys = previous?.completedChapters ?? []
+        if read {
+            keys.insert(chapter.readingKey)
+        } else {
+            keys.remove(chapter.readingKey)
+        }
+        let progress = ReadingProgress(
+            sourceID: sourceID,
+            manga: manga,
+            chapter: previous?.chapter ?? chapter,
+            pageIndex: previous?.pageIndex ?? 0,
+            downloaded: previous?.downloaded ?? false,
+            completedChapters: keys
+        )
+        if let index = updated.firstIndex(where: { $0.matches(sourceID: sourceID, manga: manga) }) {
+            updated[index] = progress
+        } else {
+            updated.append(progress)
+        }
+        if let encoded = try? JSONEncoder().encode(updated) { readingHistory = encoded }
     }
 
     private func continueReading(_ recent: ReadingProgress) -> some View {
@@ -880,6 +1032,11 @@ struct ContentView: View {
                 .textSelection(.enabled)
 
             if failure != nil {
+                if failure?.contains("browser check") == true {
+                    Button("Open site check") { openSiteCheck(sourceID: selection) }
+                        .buttonStyle(.borderedProminent)
+                        .padding(.top, 6)
+                }
                 Button("Try Again", action: retry)
                     .buttonStyle(.glass)
                     .padding(.top, 6)
@@ -988,20 +1145,61 @@ struct ContentView: View {
     }
 
     /// A passed check lives in WebKit's cookie store, so a launch can reuse it
-    /// with the user agent that earned it instead of asking for another.
+    /// with the user agent that earned it instead of asking for another. A check
+    /// passed before this was remembered under one key, keep it for Comix.
     private func restoreSitePass() {
-        guard let comix = sources.first(where: { $0.name == "Comix" }),
-              let agent = UserDefaults.standard.string(forKey: "comixWebViewUA") else { return }
-        WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
-            let pass = cookies
-                .filter { $0.domain.hasSuffix("comix.to") }
-                .map { "\($0.name)=\($0.value)" }
-                .joined(separator: "; ")
-            guard !pass.isEmpty else { return }
-            Task { @MainActor in
-                Core.setSitePass(sourceID: comix.id, cookie: pass, userAgent: agent)
+        if let legacy = UserDefaults.standard.string(forKey: "comixWebViewUA"),
+           let comix = sources.first(where: { $0.name == "Comix" }) {
+            UserDefaults.standard.set(legacy, forKey: agentKey(comix.id))
+            UserDefaults.standard.removeObject(forKey: "comixWebViewUA")
+        }
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        for source in sources {
+            guard let agent = UserDefaults.standard.string(forKey: agentKey(source.id)),
+                  let host = URL(string: source.baseUrl)?.host else { continue }
+            let sourceID = source.id
+            store.getAllCookies { cookies in
+                let pass = cookies
+                    .filter { $0.domain.hasSuffix(host) }
+                    .map { "\($0.name)=\($0.value)" }
+                    .joined(separator: "; ")
+                guard !pass.isEmpty else { return }
+                Task { @MainActor in
+                    Core.setSitePass(sourceID: sourceID, cookie: pass, userAgent: agent)
+                }
             }
         }
+    }
+
+    /// Where the user agent that earned a source's check is remembered.
+    private func agentKey(_ sourceID: UInt64) -> String {
+        "siteCheckAgent.\(sourceID)"
+    }
+
+    /// Hands a check just passed in the WebView to its source, and remembers
+    /// the agent it is bound to for the next launch.
+    private func rememberSitePass(sourceID: UInt64, cookie: String, userAgent: String) {
+        UserDefaults.standard.set(userAgent, forKey: agentKey(sourceID))
+        Core.setSitePass(sourceID: sourceID, cookie: cookie, userAgent: userAgent)
+    }
+
+    /// The solver is a host setting, so the core keeps it for every source.
+    private func applySolver() {
+        guard solverValid else { return }
+        let endpoint = solverEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = solverKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        Core.setSolver(endpoint: endpoint, key: key)
+    }
+
+    /// An empty field means no service; anything else has to be an http(s) URL,
+    /// because the core refuses to point a source anywhere else.
+    private var solverValid: Bool {
+        let endpoint = solverEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !endpoint.isEmpty else { return true }
+        guard let url = URL(string: endpoint), let scheme = url.scheme?.lowercased() else {
+            return false
+        }
+        return (scheme == "http" || scheme == "https") && url.host != nil
     }
 
     private func loadSources() {
@@ -1038,8 +1236,20 @@ struct ContentView: View {
         Task {
             do {
                 if showingSections {
+                    let labels = try await Task.detached(priority: .userInitiated) {
+                        try Core.windows(sourceID: sourceID)
+                    }.value
+                    guard token == request else { return }
+                    windows = labels
+                    // A shorter list than the last source's falls back to the
+                    // first window rather than asking for one that is not there.
+                    // A source without windows leaves the choice alone.
+                    let index = labels.isEmpty ? 0 : min(windowIndex, labels.count - 1)
+                    if !labels.isEmpty {
+                        windowIndex = index
+                    }
                     let loaded = try await Task.detached(priority: .userInitiated) {
-                        try Core.sections(sourceID: sourceID)
+                        try Core.sections(sourceID: sourceID, window: index)
                     }.value
                     guard token == request else { return }
                     sections = loaded
@@ -1056,6 +1266,9 @@ struct ContentView: View {
             } catch {
                 guard token == request else { return }
                 failure = error.localizedDescription
+                if failure?.contains("browser check") == true {
+                    probeSiteCheck(sourceID: sourceID)
+                }
             }
             busy = false
         }
@@ -1147,6 +1360,39 @@ struct CoverCard: View, Equatable {
     }
 }
 
+/// The site's ranked-window chips (`7d` / `1m` / `3m`), which re-rank every
+/// shelf for the window chosen.
+private struct WindowChips: View {
+    let windows: [String]
+    let selection: Int
+    let choose: (Int) -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ForEach(windows.indices, id: \.self) { index in
+                let active = index == selection
+                Button {
+                    guard !active else { return }
+                    choose(index)
+                } label: {
+                    Text(windows[index])
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(active ? Color.primary : Color.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(
+                            active ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.clear),
+                            in: Capsule()
+                        )
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(active ? [.isSelected] : [])
+            }
+        }
+    }
+}
+
 private struct DiscoverView: View {
     let sources: [SourceRow]
     let turboMode: Bool
@@ -1162,6 +1408,8 @@ private struct DiscoverView: View {
     @State private var error: String?
     @State private var searched = false
     @State private var comickSections: [MangaSection] = []
+    @State private var comickWindows: [String] = []
+    @AppStorage("comickWindow") private var windowIndex = 0
     @State private var comickError: String?
     @State private var comickLoading = false
     @State private var comickLoaded = false
@@ -1285,6 +1533,13 @@ private struct DiscoverView: View {
                 Text(turboMode ? "Turbo on" : "Tap a title to find reading sources")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            if comickWindows.count > 1 {
+                WindowChips(windows: comickWindows, selection: windowIndex) { index in
+                    guard index != windowIndex else { return }
+                    windowIndex = index
+                    Task { await loadComick(refresh: true) }
+                }
+            }
             if let comickError {
                 HStack(spacing: 10) {
                     Text(comickError).font(.callout).foregroundStyle(.secondary)
@@ -1329,14 +1584,21 @@ private struct DiscoverView: View {
         }
     }
 
-    private func loadComick() async {
-        guard let comick, !comickLoading, !comickLoaded else { return }
+    private func loadComick(refresh: Bool = false) async {
+        guard let comick, !comickLoading, refresh || !comickLoaded else { return }
         let id = comick.id
         comickLoading = true
         comickError = nil
         do {
+            comickWindows = try await Task.detached(priority: .userInitiated) {
+                try Core.windows(sourceID: id)
+            }.value
+            let index = comickWindows.isEmpty ? 0 : min(windowIndex, comickWindows.count - 1)
+            if !comickWindows.isEmpty {
+                windowIndex = index
+            }
             comickSections = try await Task.detached(priority: .userInitiated) {
-                try Core.sections(sourceID: id)
+                try Core.sections(sourceID: id, window: index)
             }.value
             comickLoaded = true
         } catch {
@@ -1596,9 +1858,88 @@ private struct DiscoverView: View {
 
 }
 
+/// A site check run off screen, for the challenges that resolve themselves: the
+/// site loads in a WebView the user never sees, and the moment that page holds a
+/// clearance cookie the source is given the cookies and the agent they belong to.
+///
+/// A challenge that waits for a person to tick a box cannot pass here. This
+/// gives up after a few seconds and leaves the visible sheet, which the buttons
+/// on the grid and the series screen open, to the user.
+@MainActor
+private final class SiteCheckProbe {
+    let webView: WKWebView
+    private let host: String
+    private let onPass: (String, String) -> Void
+    private var finished = false
+
+    /// Long enough for a page and its check to run, short enough that the user
+    /// is not left wondering whether anything happened.
+    private static let budget = 20
+
+    init(url: URL, onPass: @escaping (String, String) -> Void) {
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 640))
+        self.webView = webView
+        self.host = url.host ?? ""
+        self.onPass = onPass
+        webView.load(URLRequest(url: url))
+
+        Task { @MainActor [weak self] in
+            for _ in 0..<Self.budget {
+                try? await Task.sleep(for: .seconds(1))
+                // A pass ends the attempt, so the loop only keeps the budget.
+                guard let probe = self, !probe.finished else { return }
+                probe.check()
+            }
+            self?.stop()
+        }
+    }
+
+    /// Ends the attempt: the sheet is about to take over, or the budget ran out.
+    func stop() {
+        guard !finished else { return }
+        finished = true
+        webView.stopLoading()
+    }
+
+    /// A clearance cookie is what a site hands a browser that passed, so it is
+    /// also what the source has to send with its own requests.
+    private func check() {
+        guard !host.isEmpty else { return }
+        let host = self.host
+        WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
+            let passed = cookies.contains {
+                $0.name == "cf_clearance" && $0.domain.hasSuffix(host)
+            }
+            guard passed else { return }
+            Task { @MainActor in self?.hand() }
+        }
+    }
+
+    private func hand() {
+        guard !finished else { return }
+        let host = self.host
+        webView.evaluateJavaScript("navigator.userAgent") { [weak self] userAgent, _ in
+            guard let agent = userAgent as? String else { return }
+            WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
+                let pass = cookies
+                    .filter { $0.domain.hasSuffix(host) }
+                    .map { "\($0.name)=\($0.value)" }
+                    .joined(separator: "; ")
+                Task { @MainActor in
+                    guard let self, !self.finished, !pass.isEmpty else { return }
+                    self.stop()
+                    self.onPass(pass, agent)
+                }
+            }
+        }
+    }
+}
+
 /// A site page opened inside the app instead of handing off to Safari.
 private struct BrowserLink: Identifiable {
     let url: URL
+    /// The source whose check this page solves, when it is opened for one.
+    var sourceID: UInt64? = nil
     var id: String { url.absoluteString }
 }
 
@@ -1615,11 +1956,11 @@ private struct InAppBrowser: View {
     /// Hands the page's cookies and user agent to the host before closing, so a
     /// site check solved here can be reused by the source.
     private func capture() {
-        guard let onCapture else { return }
+        guard let onCapture, let host = url.host else { return }
         webView.evaluateJavaScript("navigator.userAgent") { userAgent, _ in
             WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
                 let pass = cookies
-                    .filter { $0.domain.hasSuffix("comix.to") }
+                    .filter { $0.domain.hasSuffix(host) }
                     .map { "\($0.name)=\($0.value)" }
                     .joined(separator: "; ")
                 guard !pass.isEmpty, let agent = userAgent as? String else { return }
@@ -1633,6 +1974,7 @@ private struct InAppBrowser: View {
         switch url.host ?? "" {
         case "comick.dev": return "Comick"
         case "comix.to": return "Comix"
+        case "mangadot.net": return "MangaDot"
         default: return url.host ?? "Browser"
         }
     }
