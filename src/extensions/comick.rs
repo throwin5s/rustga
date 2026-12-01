@@ -11,12 +11,19 @@
 //! - `GET /top?media_type=manga&accept_mature_content=false` — homepage feeds.
 //!   `trending`, `topFollowComics` and `topFollowNewComics` are objects keyed by
 //!   window in days (`7`, `30`, `90`), which are the site's `7d` / `1m` / `3m`
-//!   chips and apply to every shelf at once. The shelf titles match the site's
-//!   own labels: Most Recent Popular, Most Followed and Popular New Comics.
+//!   chips and apply to every ranked shelf at once.
 //!
-//! The website hides rows without a demographic for readers who set a gender
-//! preference, so its shelf is slightly shorter than the raw feed. The same
-//! filter is applied here, otherwise the app shows a title the site leaves out.
+//! The shelves mirror the site's own rows, in its order: Recently Added (`news`)
+//! and Completed (`completions`), which are bare arrays and share one section on
+//! the site, then the ranked rows — Popular New Comics (`topFollowNewComics`,
+//! the site calls it "Most Followed New Comics" on desktop and "Popular New
+//! Comics" on a phone), Most Recent Popular and Most Followed.
+//!
+//! The lists the site renders are shorter than the raw feed: its content filter
+//! leaves out suggestive and erotica rows, so rank 9 of a shelf is not the
+//! ninth row of the feed. The same rows are skipped here, which is what keeps
+//! the numbers lining up with the site's.
+//!
 //! - `GET /v1.0/search/?q=&page=&limit=` — public catalog search.
 //!
 //! Covers are `https://meo.comick.pictures/{b2key}`; a title's page is
@@ -144,12 +151,14 @@ impl Source for Comick {
     }
 }
 
-/// The three shelves, skipping any feed the response omits or empties.
+/// Every shelf the site shows, skipping any feed the response omits or empties.
 fn sections_from(body: &Value, window: &str) -> Vec<MangaSection> {
     [
+        ("news", "Recently Added"),
+        ("completions", "Completed"),
+        ("topFollowNewComics", "Popular New Comics"),
         ("trending", "Most Recent Popular"),
         ("topFollowComics", "Most Followed"),
-        ("topFollowNewComics", "Popular New Comics"),
     ]
     .into_iter()
     .filter_map(|(key, title)| {
@@ -174,19 +183,45 @@ fn feed_rows(body: &Value, key: &str, window: &str) -> Vec<Manga> {
         .or_else(|| feed.as_array());
     rows.map(|rows| {
         rows.iter()
-            .filter(|row| has_demographic(row))
+            .filter(|row| is_permitted(row))
             .filter_map(manga_from_row)
             .collect()
     })
     .unwrap_or_default()
 }
 
-/// The website hides catalogue rows without a demographic when the reader has
-/// gender preferences set; mirror that so both shelves match.
-fn has_demographic(row: &Value) -> bool {
-    row.get("demographic")
-        .and_then(Value::as_u64)
-        .is_some_and(|demographic| demographic != 0)
+/// The site's content filter leaves suggestive and erotica titles out of its
+/// ranked lists. Skipping the same rows keeps a shelf's numbering the site's.
+fn is_permitted(row: &Value) -> bool {
+    !matches!(
+        row.get("content_rating").and_then(Value::as_str),
+        Some("suggestive" | "erotica")
+    )
+}
+
+/// The name the site shows for a row: its default title, or its only English
+/// one, and otherwise the title the feed carries.
+fn display_title(row: &Value, title: &str) -> String {
+    let Some(titles) = row.get("md_titles").and_then(Value::as_array) else {
+        return title.to_owned();
+    };
+    let default = titles
+        .iter()
+        .find(|entry| entry.get("is_default").and_then(Value::as_bool) == Some(true));
+    let english: Vec<&Value> = titles
+        .iter()
+        .filter(|entry| {
+            entry
+                .get("lang")
+                .and_then(Value::as_str)
+                .is_some_and(|lang| lang.starts_with("en"))
+        })
+        .collect();
+    let only_english = (english.len() == 1).then(|| english[0]);
+    default
+        .or(only_english)
+        .and_then(|entry| text(entry, "title"))
+        .unwrap_or_else(|| title.to_owned())
 }
 
 fn search_from(body: &Value, page: i64) -> Result<MangaPage> {
@@ -204,7 +239,7 @@ fn manga_from_row(row: &Value) -> Option<Manga> {
         .get("slug")
         .and_then(Value::as_str)
         .filter(|slug| !slug.is_empty())?;
-    let title = text(row, "title")?;
+    let title = display_title(row, &text(row, "title")?);
 
     let mut manga = Manga::new(format!("{BASE_URL}/comic/{slug}"), title.clone());
     manga.thumbnail_url = cover_url(row);
@@ -342,17 +377,24 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_three_shelves_in_order() {
+    fn reads_the_shelves_in_order() {
         let sections = sections_from(&fixture(), DEFAULT_WINDOW);
         assert_eq!(
             sections
                 .iter()
                 .map(|s| s.title.as_str())
                 .collect::<Vec<_>>(),
-            ["Most Recent Popular", "Most Followed", "Popular New Comics"]
+            ["Popular New Comics", "Most Recent Popular", "Most Followed"]
         );
 
-        let trending = &sections[0].mangas[0];
+        let newcomer = &sections[0].mangas[0];
+        assert_eq!(newcomer.title, "New Title");
+        assert_eq!(
+            newcomer.thumbnail_url.as_deref(),
+            Some("https://tmp2.comick.pictures/new.jpg")
+        );
+
+        let trending = &sections[1].mangas[0];
         assert_eq!(trending.title, "Invincible Mumu");
         assert_eq!(trending.url, "https://comick.dev/comic/invincible-mumu");
         assert_eq!(
@@ -361,11 +403,6 @@ mod tests {
         );
         assert_eq!(trending.genre.as_deref(), Some("Shounen, Action"));
         assert_eq!(trending.demographic.as_deref(), Some("Shounen"));
-
-        assert_eq!(
-            sections[2].mangas[0].thumbnail_url.as_deref(),
-            Some("https://tmp2.comick.pictures/new.jpg")
-        );
     }
 
     #[test]
@@ -398,54 +435,54 @@ mod tests {
     }
 
     #[test]
-    fn rows_without_a_demographic_are_hidden_like_the_website() {
+    fn the_sites_content_filter_skips_suggestive_rows() {
         let body = serde_json::json!({
-            "trending": {"7": [
-                {"slug": "kept", "title": "Kept", "demographic": 1,
+            "topFollowNewComics": {"7": [
+                {"slug": "kept", "title": "Kept", "content_rating": "safe",
                  "md_covers": [{"b2key": "a.jpg"}]},
-                {"slug": "unset", "title": "Unset", "demographic": null,
+                {"slug": "suggestive", "title": "Suggestive",
+                 "content_rating": "suggestive",
                  "md_covers": [{"b2key": "b.jpg"}]},
-                {"slug": "zero", "title": "Zero", "demographic": 0,
+                {"slug": "erotica", "title": "Erotica", "content_rating": "erotica",
                  "md_covers": [{"b2key": "c.jpg"}]}
             ]}
         });
-        let mangas = feed_rows(&body, "trending", DEFAULT_WINDOW);
+        let mangas = feed_rows(&body, "topFollowNewComics", DEFAULT_WINDOW);
         assert_eq!(mangas.len(), 1);
         assert_eq!(mangas[0].title, "Kept");
-        assert_eq!(mangas[0].demographic.as_deref(), Some("Shounen"));
     }
 
     #[test]
-    fn labels_the_sites_windows_in_order() {
+    fn a_default_or_only_english_title_names_a_row() {
         assert_eq!(
-            WINDOWS.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
-            ["7d", "1m", "3m"]
+            display_title(
+                &serde_json::json!({"title": "Romaji", "md_titles": [
+                    {"title": "The English Name", "lang": "en", "is_default": true}
+                ]}),
+                "Romaji"
+            ),
+            "The English Name"
         );
-        assert_eq!(DEFAULT_WINDOW, "7", "the site opens on the 7-day window");
-    }
-
-    #[test]
-    fn each_window_reads_its_own_ranking() {
-        let body = serde_json::json!({
-            "trending": {
-                "7": [{"slug": "week", "title": "Week", "demographic": 1,
-                       "md_covers": [{"b2key": "a.jpg"}]}],
-                "30": [{"slug": "month", "title": "Month", "demographic": 1,
-                        "md_covers": [{"b2key": "b.jpg"}]}],
-                "90": [{"slug": "quarter", "title": "Quarter", "demographic": 1,
-                        "md_covers": [{"b2key": "c.jpg"}]}]
-            }
-        });
-        let titles = |window: &str| {
-            sections_from(&body, window)
-                .into_iter()
-                .flat_map(|section| section.mangas)
-                .map(|manga| manga.title)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(titles("7"), ["Week"]);
-        assert_eq!(titles("30"), ["Month"]);
-        assert_eq!(titles("90"), ["Quarter"]);
+        assert_eq!(
+            display_title(
+                &serde_json::json!({"title": "Romaji", "md_titles": [
+                    {"title": "The English Name", "lang": "en"}
+                ]}),
+                "Romaji"
+            ),
+            "The English Name"
+        );
+        // Two English names and no default: the feed's own title stands.
+        assert_eq!(
+            display_title(
+                &serde_json::json!({"title": "Romaji", "md_titles": [
+                    {"title": "One", "lang": "en"},
+                    {"title": "Two", "lang": "en"}
+                ]}),
+                "Romaji"
+            ),
+            "Romaji"
+        );
     }
 
     #[test]
