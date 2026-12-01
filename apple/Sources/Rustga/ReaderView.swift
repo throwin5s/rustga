@@ -307,6 +307,9 @@ struct ReaderView: View {
     @State private var scrubbing = false
     /// The next chapter failed to open; the current pages stay readable.
     @State private var nextFailure: String?
+    /// A page is zoomed, so the chapter holds still while a drag pans that
+    /// page instead of scrolling the chapter.
+    @State private var zoomedPage = false
     /// A single tap waits for a possible double tap before it opens the bar.
     @State private var tapTask: Task<Void, Never>?
     /// When the pages last moved, so a tap that stops a scroll is not a tap on
@@ -468,7 +471,8 @@ struct ReaderView: View {
                                     if row.offset == 0, segment.id != firstSegmentID {
                                         chapterDivider(segment.chapter)
                                     }
-                                    PageImage(sourceID: sourceID, page: row.element) { visible in
+                                    PageImage(sourceID: sourceID, page: row.element,
+                                              onZoom: { zoomedPage = $0 }) { visible in
                                         prefetch(after: visible)
                                     }
                                 }
@@ -477,6 +481,9 @@ struct ReaderView: View {
                     }
                     .scrollTargetLayout()
                 }
+                // A zoomed page pans with the finger, so the chapter waits
+                // until the page is fitted again.
+                .scrollDisabled(zoomedPage)
                 .scrollPosition(id: $visiblePage, anchor: .top)
                 .scrollIndicators(.never)
                 .onScrollPhaseChange { _, phase in
@@ -887,6 +894,7 @@ struct ReaderView: View {
             showing = requested
             userScrolling = false
             appending = false
+            zoomedPage = false
             let startingPage = resume?.chapter.id == requested.id ? resume?.page(in: loaded) : loaded.first
             resume = nil
             visiblePage = startingPage?.id
@@ -948,6 +956,9 @@ struct ReaderView: View {
 private struct PageImage: View {
     let sourceID: UInt64
     let page: Page
+    /// Tells the reader whether this page is zoomed, so the chapter holds
+    /// still while a drag pans the page.
+    let onZoom: (Bool) -> Void
     let onVisible: (Page) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -961,7 +972,9 @@ private struct PageImage: View {
     var body: some View {
         Group {
             if let image {
-                ZoomingPage(image: image, zoomed: { _ in }, doubleTapped: {})
+                ZoomingPage(image: image,
+                            zoomed: { zoomed in onZoom(zoomed) },
+                            doubleTapped: {})
                     .transition(.opacity)
             } else if let failed {
                 VStack(spacing: 8) {
@@ -994,6 +1007,9 @@ private struct PageImage: View {
             }
             onVisible(page)
         }
+        // A zoomed page that scrolls away must not leave the chapter frozen,
+        // so it reports itself fitted again.
+        .onDisappear { onZoom(false) }
         .task(id: "\(page.id)#\(attempt)") { await load() }
     }
 

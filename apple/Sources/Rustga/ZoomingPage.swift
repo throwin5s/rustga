@@ -85,12 +85,17 @@ struct ZoomingPage: View {
     }
 
     /// A zoomed page moves only as far as its own edges, so it cannot be
-    /// dragged off its row and leave an empty half behind.
+    /// dragged off its row and leave an empty half behind. The page is scaled
+    /// about the spot tapped, so its edges reach the row's on each side by the
+    /// room that spot left them, not evenly by half.
     private func limited(_ offset: CGSize) -> CGSize {
-        let width = max(0, drawn.width * (scale - 1) / 2)
-        let height = max(0, drawn.height * (scale - 1) / 2)
-        return CGSize(width: min(max(offset.width, -width), width),
-                      height: min(max(offset.height, -height), height))
+        let grow = max(0, scale - 1)
+        let right = anchor.x * grow * drawn.width
+        let left = (1 - anchor.x) * grow * drawn.width
+        let down = anchor.y * grow * drawn.height
+        let up = (1 - anchor.y) * grow * drawn.height
+        return CGSize(width: min(max(offset.width, -left), right),
+                      height: min(max(offset.height, -up), down))
     }
 }
 
