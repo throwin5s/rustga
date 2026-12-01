@@ -22,13 +22,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         source.info().base_url
     );
 
-    let popular = source.popular(1)?;
-    println!(
-        "popular: {} items, next page: {}, first: {}",
-        popular.mangas.len(),
-        popular.has_next_page,
-        popular.mangas[0].title
-    );
+    // The "most tracked" shelf sits behind the site's browser check, which only
+    // the host can pass, so a live run reports whichever answer it gets.
+    match source.popular(1) {
+        Ok(popular) => println!(
+            "popular: {} items, next page: {}, first: {}",
+            popular.mangas.len(),
+            popular.has_next_page,
+            popular.mangas[0].title
+        ),
+        Err(error) => println!("popular: {error}"),
+    }
 
     let latest = source.latest(1)?;
     println!(
@@ -70,10 +74,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let pages = source.pages(chapter)?;
         println!("pages: {} first: {}", pages.len(), pages[0].url);
 
-        // Image bytes, including whatever headers the site expects.
-        let http = rustga::HttpSource::new(0)?;
-        let bytes = http.get_bytes(&pages[0].url)?;
-        println!("first image: {} bytes", bytes.len());
+        // Image bytes, with whatever headers and pass the source needs.
+        match source.image(&pages[0]) {
+            Ok(bytes) => println!("first image: {} bytes", bytes.len()),
+            Err(error) => println!("first image: {error}"),
+        }
     }
 
     // Omniscient Reader: 312 chapters, which the SSR page does not ship. Measure

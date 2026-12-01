@@ -1,17 +1,33 @@
 //! MangaDot — <https://mangadot.net>.
 //!
 //! Hybrid source: the site's own JSON API for search, series details and
-//! chapters, its server-rendered HTML for listings and reader pages. No
+//! chapters, its server-rendered HTML for the "most tracked" listing. No
 //! Keiyoushi extension exists for MangaDot, so every endpoint below was found on
 //! the live site rather than borrowed.
 //!
 //! Endpoints in use:
 //!
-//! - `GET /api/search?search=&limit=&page=` — JSON, `manga_list` + `pagination`
+//! - `GET /api/search?search=&limit=&page=` — JSON, `manga_list` + `pagination`;
+//!   an empty query is the recently updated feed, newest chapter first
 //! - `GET /api/manga/{id}` — JSON, full series metadata
 //! - `GET /api/manga/{id}/chapters/list` — JSON, every release in one response
-//! - `GET /view-all/{route}?page=` — SSR cards, 28 per page
-//! - `GET /api/chapters/{id}/images` — ordered page manifest for one chapter
+//! - `GET /api/uploads/{id}/images` — ordered page manifest for one chapter
+//! - `GET /view-all/most-tracked?page=` — SSR cards, 28 per page
+//!
+//! ## The browser check
+//!
+//! Cloudflare fronts the site's pages and its page images with a Turnstile check
+//! no headless client can answer: `/`, `/manga/{id}` and `/chapters/…` reply
+//! `403` with `cf-mitigated: challenge`. `/api/…` is not challenged, so search,
+//! details, chapters, page manifests and the recently updated feed need no pass
+//! at all.
+//!
+//! Page images and the "most tracked" listing still do. The host passes the
+//! check in its WebView and hands the resulting `cf_clearance` cookies here
+//! through [`Source::set_site_pass`], together with that WebView's user agent,
+//! since the clearance is bound to it; every request then sends both. Without
+//! them this source returns a message naming the check, which the host turns
+//! into a button.
 //!
 //! ## One request per screen, like a Mihon extension
 //!
@@ -23,6 +39,7 @@
 //! pages, so a series opens as fast as its JSON downloads.
 
 use std::collections::HashSet;
+use std::sync::Mutex;
 
 use scraper::{ElementRef, Html, Selector};
 use serde_json::Value;
@@ -45,9 +62,21 @@ const RATE_LIMIT_MS: u64 = 250;
 /// the same chapter behind the same number, so they must be filtered.
 const LANGUAGE: &str = "en";
 
+/// Returned when the site wants the browser check this client cannot answer.
+/// The host offers a button for any message naming a browser check.
+const SITE_CHECK: &str =
+    "MangaDot needs a browser check. Pass it once in the browser, then try again.";
+
+/// A browser check the host passed in its WebView, with the agent it earned.
+struct Pass {
+    cookie: String,
+    user_agent: Option<String>,
+}
+
 pub struct MangaDot {
     info: SourceInfo,
     http: HttpSource,
+    pass: Mutex<Option<Pass>>,
 }
 
 impl MangaDot {
@@ -56,6 +85,7 @@ impl MangaDot {
             info: SourceInfo::new("MangaDot", LANGUAGE, 1, BASE_URL),
             http: HttpSource::new(RATE_LIMIT_MS)?
                 .with_header("Referer", &format!("{BASE_URL}/"))?,
+            pass: Mutex::new(None),
         })
     }
 
@@ -63,9 +93,64 @@ impl MangaDot {
         join_url(BASE_URL, path)
     }
 
+    /// The cookies and user agent the host's site check produced, if any.
+    fn pass_headers(&self) -> Vec<(&'static str, String)> {
+        let mut headers = Vec::new();
+        if let Ok(pass) = self.pass.lock() {
+            if let Some(pass) = pass.as_ref() {
+                headers.push(("Cookie", pass.cookie.clone()));
+                if let Some(agent) = pass.user_agent.as_ref() {
+                    headers.push(("User-Agent", agent.clone()));
+                }
+            }
+        }
+        headers
+    }
+
+    /// One GET with the pass attached, its status checked here rather than by
+    /// [`HttpSource`] so a challenge can be told apart from a real refusal.
+    fn send(&self, url: &str, accept: Option<&str>) -> Result<reqwest::blocking::Response> {
+        let mut extra = self.pass_headers();
+        if let Some(accept) = accept {
+            extra.push(("Accept", accept.to_owned()));
+        }
+        let borrowed = extra
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect::<Vec<_>>();
+        let response = self.http.get_with_unchecked(url, &borrowed)?;
+        let status = response.status();
+        if !status.is_success() {
+            // A refusal on a page or image is Cloudflare asking for a browser,
+            // not a missing series.
+            if status == reqwest::StatusCode::FORBIDDEN {
+                return Err(Error::Parse(SITE_CHECK.to_owned()));
+            }
+            return Err(Error::Http {
+                status: status.as_u16(),
+                url: url.to_owned(),
+            });
+        }
+        Ok(response)
+    }
+
+    fn json(&self, url: &str) -> Result<Value> {
+        Ok(self
+            .send(url, Some("application/json, text/plain, */*"))?
+            .json()?)
+    }
+
+    fn text(&self, url: &str) -> Result<String> {
+        Ok(self.send(url, None)?.text()?)
+    }
+
+    fn bytes(&self, url: &str) -> Result<Vec<u8>> {
+        Ok(self.send(url, None)?.bytes()?.to_vec())
+    }
+
     fn listing(&self, route: &str, page: i64) -> Result<MangaPage> {
         let url = self.absolute(&format!("/view-all/{route}?page={}", page.max(1)))?;
-        parse_cards(&self.http.get_text(&url)?)
+        parse_cards(&self.text(&url)?)
     }
 
     fn search_url(query: &str, page: i64) -> Result<String> {
@@ -88,27 +173,42 @@ impl Source for MangaDot {
         true
     }
 
+    fn set_site_pass(&self, cookie: &str, user_agent: Option<&str>) {
+        if let Ok(mut pass) = self.pass.lock() {
+            *pass = (!cookie.trim().is_empty()).then(|| Pass {
+                cookie: cookie.trim().to_owned(),
+                user_agent: user_agent
+                    .map(str::trim)
+                    .filter(|agent| !agent.is_empty())
+                    .map(str::to_owned),
+            });
+        }
+    }
+
+    /// The site's "most tracked" shelf, which only its HTML publishes, so a
+    /// browser check has to be passed first.
     fn popular(&self, page: i64) -> Result<MangaPage> {
         self.listing("most-tracked", page)
     }
 
+    /// The recently updated feed. `/view-all/latest-updates` lists the same
+    /// titles, but its HTML sits behind the browser check and the API does not.
     fn latest(&self, page: i64) -> Result<MangaPage> {
-        self.listing("latest-updates", page)
+        let body = self.json(&Self::search_url("", page)?)?;
+        parse_search(&body)
     }
 
     fn search(&self, query: &str, page: i64, _filters: &FilterValues) -> Result<MangaPage> {
         if query.trim().is_empty() {
             return self.popular(page);
         }
-        let body = self.http.get_json(&Self::search_url(query, page)?)?;
+        let body = self.json(&Self::search_url(query, page)?)?;
         parse_search(&body)
     }
 
     fn details(&self, manga: &Manga) -> Result<Manga> {
         let id = manga_id(&manga.url).ok_or_else(|| Error::NotFound(manga.url.clone()))?;
-        let body = self
-            .http
-            .get_json(&self.absolute(&format!("/api/manga/{id}"))?)?;
+        let body = self.json(&self.absolute(&format!("/api/manga/{id}"))?)?;
         let data = body
             .get("manga")
             .ok_or_else(|| Error::Parse("missing manga object".to_owned()))?;
@@ -155,9 +255,7 @@ impl Source for MangaDot {
 
     fn chapters(&self, manga: &Manga) -> Result<Vec<Chapter>> {
         let id = manga_id(&manga.url).ok_or_else(|| Error::NotFound(manga.url.clone()))?;
-        let body = self
-            .http
-            .get_json(&self.absolute(&format!("/api/manga/{id}/chapters/list"))?)?;
+        let body = self.json(&self.absolute(&format!("/api/manga/{id}/chapters/list"))?)?;
 
         let mut chapters = parse_chapter_list(&body, LANGUAGE)?;
         chapters.sort_by(|left, right| {
@@ -175,9 +273,7 @@ impl Source for MangaDot {
                 .any(|(key, value)| key == "source" && value == "user")
         });
         let route = if uploaded { "uploads" } else { "chapters" };
-        let body = self
-            .http
-            .get_json(&self.absolute(&format!("/api/{route}/{id}/images"))?)?;
+        let body = self.json(&self.absolute(&format!("/api/{route}/{id}/images"))?)?;
         let images = parse_page_manifest(&body)?;
         let pages = images
             .iter()
@@ -199,7 +295,7 @@ impl Source for MangaDot {
 
     fn image(&self, page: &Page) -> Result<Vec<u8>> {
         let url = self.image_url(page)?;
-        self.http.get_bytes(&url)
+        self.bytes(&url)
     }
 }
 
@@ -590,6 +686,51 @@ mod tests {
             page.mangas[0].thumbnail_url.as_deref(),
             Some("https://mangadot.net/uploads/thumbs/320/cover.webp")
         );
+        assert!(page.has_next_page);
+    }
+
+    /// The JSON endpoints answer an app client; only pages and images need the
+    /// pass, and it has to travel with them once the host has one.
+    #[test]
+    fn a_site_pass_travels_with_every_request() {
+        let source = MangaDot::new().expect("MangaDot source needs a working HTTP client");
+        assert!(source.pass_headers().is_empty());
+
+        source.set_site_pass(
+            "cf_clearance=abc; __cf_bm=def",
+            Some("Mozilla/5.0 (Macintosh)"),
+        );
+        assert_eq!(
+            source.pass_headers(),
+            vec![
+                ("Cookie", "cf_clearance=abc; __cf_bm=def".to_owned()),
+                ("User-Agent", "Mozilla/5.0 (Macintosh)".to_owned()),
+            ]
+        );
+
+        source.set_site_pass(" ", None);
+        assert!(source.pass_headers().is_empty());
+    }
+
+    #[test]
+    fn reads_titles_from_the_search_payload() {
+        let body = serde_json::json!({
+            "manga_list": [
+                {"id": 175, "title": "Omniscient Reader", "photo": "/uploads/cover.webp",
+                 "genres": ["Action", "Seinen"], "status": "Ongoing", "year": 2020,
+                 "title_native": "전지적 독자 시점", "alt_titles": ["ORV"]},
+                {"id": 176, "title": null}
+            ],
+            "pagination": {"current_page": 1, "total_pages": 2}
+        });
+        let page = parse_search(&body).unwrap();
+        assert_eq!(page.mangas.len(), 1);
+        assert_eq!(page.mangas[0].url, "https://mangadot.net/manga/175");
+        assert_eq!(page.mangas[0].title, "Omniscient Reader");
+        assert_eq!(page.mangas[0].genre.as_deref(), Some("Action, Seinen"));
+        assert_eq!(page.mangas[0].status, MangaStatus::Ongoing);
+        assert_eq!(page.mangas[0].demographic.as_deref(), Some("Seinen"));
+        assert_eq!(page.mangas[0].year, Some(2020));
         assert!(page.has_next_page);
     }
 }
