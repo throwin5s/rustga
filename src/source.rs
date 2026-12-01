@@ -113,6 +113,19 @@ pub trait Source: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Ranked time windows the shelves can be read over, labelled as the site
+    /// labels them (`7d`, `1m`, `3m`). The first is the default; empty means
+    /// the shelves have one fixed window.
+    fn windows(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// [`Source::sections`] read over `windows()[window]`. Index 0 is the
+    /// default, so a source with one window leaves this alone.
+    fn sections_at(&self, _window: usize) -> Result<Vec<MangaSection>> {
+        self.sections()
+    }
+
     /// Whether the host should open a title on the site instead of its series
     /// page, because the source cannot serve chapters to the app.
     fn browse_only(&self) -> bool {

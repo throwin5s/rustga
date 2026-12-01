@@ -10,9 +10,9 @@
 //!
 //! - `GET /top?media_type=manga&accept_mature_content=false` — homepage feeds.
 //!   `trending`, `topFollowComics` and `topFollowNewComics` are objects keyed by
-//!   window in days (`7`, `30`, `90`); this source reads the 7-day window. The
-//!   shelf titles match the site's own labels: Most Recent Popular, Most
-//!   Followed and Popular New Comics.
+//!   window in days (`7`, `30`, `90`), which are the site's `7d` / `1m` / `3m`
+//!   chips and apply to every shelf at once. The shelf titles match the site's
+//!   own labels: Most Recent Popular, Most Followed and Popular New Comics.
 //!
 //! The website hides rows without a demographic for readers who set a gender
 //! preference, so its shelf is slightly shorter than the raw feed. The same
@@ -42,8 +42,12 @@ const RATE_LIMIT_MS: u64 = 300;
 
 const LANGUAGE: &str = "en";
 
-/// The ranked window every shelf reads.
-const WINDOW: &str = "7";
+/// The site's window chips, labelled as it labels them, with the API's window
+/// key in days beside each. The first is the default the site opens on.
+const WINDOWS: [(&str, &str); 3] = [("7d", "7"), ("1m", "30"), ("3m", "90")];
+
+/// Window every shelf falls back to when a host asks for one it does not have.
+const DEFAULT_WINDOW: &str = WINDOWS[0].1;
 
 pub struct Comick {
     info: SourceInfo,
@@ -78,7 +82,20 @@ impl Source for Comick {
 
     /// The three shelves the Browse screen shows, in display order.
     fn sections(&self) -> Result<Vec<MangaSection>> {
-        Ok(sections_from(&self.top()?))
+        self.sections_at(0)
+    }
+
+    /// The site's `7d` / `1m` / `3m` chips.
+    fn windows(&self) -> Vec<String> {
+        WINDOWS
+            .iter()
+            .map(|(label, _)| (*label).to_owned())
+            .collect()
+    }
+
+    fn sections_at(&self, window: usize) -> Result<Vec<MangaSection>> {
+        let key = WINDOWS.get(window).map_or(DEFAULT_WINDOW, |(_, key)| *key);
+        Ok(sections_from(&self.top()?, key))
     }
 
     fn popular(&self, page: i64) -> Result<MangaPage> {
@@ -86,7 +103,11 @@ impl Source for Comick {
         if page > 1 {
             return Ok(MangaPage::single(Vec::new()));
         }
-        Ok(MangaPage::single(feed_rows(&self.top()?, "trending")))
+        Ok(MangaPage::single(feed_rows(
+            &self.top()?,
+            "trending",
+            DEFAULT_WINDOW,
+        )))
     }
 
     fn search(&self, query: &str, page: i64, _filters: &FilterValues) -> Result<MangaPage> {
@@ -124,7 +145,7 @@ impl Source for Comick {
 }
 
 /// The three shelves, skipping any feed the response omits or empties.
-fn sections_from(body: &Value) -> Vec<MangaSection> {
+fn sections_from(body: &Value, window: &str) -> Vec<MangaSection> {
     [
         ("trending", "Most Recent Popular"),
         ("topFollowComics", "Most Followed"),
@@ -132,7 +153,7 @@ fn sections_from(body: &Value) -> Vec<MangaSection> {
     ]
     .into_iter()
     .filter_map(|(key, title)| {
-        let mangas = feed_rows(body, key);
+        let mangas = feed_rows(body, key, window);
         (!mangas.is_empty()).then(|| MangaSection {
             title: title.to_owned(),
             mangas,
@@ -141,14 +162,14 @@ fn sections_from(body: &Value) -> Vec<MangaSection> {
     .collect()
 }
 
-fn feed_rows(body: &Value, key: &str) -> Vec<Manga> {
+fn feed_rows(body: &Value, key: &str, window: &str) -> Vec<Manga> {
     let Some(feed) = body.get(key) else {
         return Vec::new();
     };
     // With `type` and `day` the feed is a bare array; the homepage payload
     // keys every feed by window.
     let rows = feed
-        .get(WINDOW)
+        .get(window)
         .and_then(Value::as_array)
         .or_else(|| feed.as_array());
     rows.map(|rows| {
@@ -322,7 +343,7 @@ mod tests {
 
     #[test]
     fn reads_the_three_shelves_in_order() {
-        let sections = sections_from(&fixture());
+        let sections = sections_from(&fixture(), DEFAULT_WINDOW);
         assert_eq!(
             sections
                 .iter()
@@ -388,10 +409,43 @@ mod tests {
                  "md_covers": [{"b2key": "c.jpg"}]}
             ]}
         });
-        let mangas = feed_rows(&body, "trending");
+        let mangas = feed_rows(&body, "trending", DEFAULT_WINDOW);
         assert_eq!(mangas.len(), 1);
         assert_eq!(mangas[0].title, "Kept");
         assert_eq!(mangas[0].demographic.as_deref(), Some("Shounen"));
+    }
+
+    #[test]
+    fn labels_the_sites_windows_in_order() {
+        assert_eq!(
+            WINDOWS.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
+            ["7d", "1m", "3m"]
+        );
+        assert_eq!(DEFAULT_WINDOW, "7", "the site opens on the 7-day window");
+    }
+
+    #[test]
+    fn each_window_reads_its_own_ranking() {
+        let body = serde_json::json!({
+            "trending": {
+                "7": [{"slug": "week", "title": "Week", "demographic": 1,
+                       "md_covers": [{"b2key": "a.jpg"}]}],
+                "30": [{"slug": "month", "title": "Month", "demographic": 1,
+                        "md_covers": [{"b2key": "b.jpg"}]}],
+                "90": [{"slug": "quarter", "title": "Quarter", "demographic": 1,
+                        "md_covers": [{"b2key": "c.jpg"}]}]
+            }
+        });
+        let titles = |window: &str| {
+            sections_from(&body, window)
+                .into_iter()
+                .flat_map(|section| section.mangas)
+                .map(|manga| manga.title)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(titles("7"), ["Week"]);
+        assert_eq!(titles("30"), ["Month"]);
+        assert_eq!(titles("90"), ["Quarter"]);
     }
 
     #[test]
