@@ -17,6 +17,8 @@ struct ZoomingPage: UIViewRepresentable {
     /// Whether the page is zoomed, so the reader can hold its scrolling still
     /// while a drag pans the page.
     let zoomed: (Bool) -> Void
+    /// Called when the page's zoom begins, so the tap does not open the bar.
+    let doubleTapped: () -> Void
 
     func makeUIView(context: Context) -> PageScrollView {
         let scroll = PageScrollView()
@@ -50,6 +52,7 @@ struct ZoomingPage: UIViewRepresentable {
         doubleTap.cancelsTouchesInView = false
         doubleTap.delaysTouchesEnded = false
         page.addGestureRecognizer(doubleTap)
+        context.coordinator.doubleTapped = doubleTapped
         return scroll
     }
 
@@ -59,7 +62,7 @@ struct ZoomingPage: UIViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(zoomed: zoomed)
+        Coordinator(zoomed: zoomed, doubleTapped: doubleTapped)
     }
 
     /// A scroll view that says how wide it is when it is laid out, so the page
@@ -75,12 +78,14 @@ struct ZoomingPage: UIViewRepresentable {
 
     final class Coordinator: NSObject, UIScrollViewDelegate {
         let zoomed: (Bool) -> Void
+        var doubleTapped: () -> Void
         var image: CGImage?
         weak var page: UIImageView?
         weak var scroll: UIScrollView?
 
-        init(zoomed: @escaping (Bool) -> Void) {
+        init(zoomed: @escaping (Bool) -> Void, doubleTapped: @escaping () -> Void) {
             self.zoomed = zoomed
+            self.doubleTapped = doubleTapped
         }
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? {
@@ -118,6 +123,7 @@ struct ZoomingPage: UIViewRepresentable {
         }
 
         @objc func doubleTap(_ gesture: UITapGestureRecognizer) {
+            doubleTapped()
             guard let scroll, let page else { return }
             guard scroll.zoomScale <= 1.01 else {
                 scroll.setZoomScale(1, animated: true)
@@ -141,6 +147,8 @@ struct ZoomingPage: NSViewRepresentable {
     /// Whether the page is zoomed, so the reader can hold its scrolling still
     /// while a drag pans the page.
     let zoomed: (Bool) -> Void
+    /// Called when the page's zoom begins, so the tap does not open the bar.
+    let doubleTapped: () -> Void
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView()
@@ -166,6 +174,7 @@ struct ZoomingPage: NSViewRepresentable {
         )
         doubleClick.numberOfClicksRequired = 2
         page.addGestureRecognizer(doubleClick)
+        context.coordinator.doubleTapped = doubleTapped
         return scroll
     }
 
@@ -175,17 +184,19 @@ struct ZoomingPage: NSViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(zoomed: zoomed)
+        Coordinator(zoomed: zoomed, doubleTapped: doubleTapped)
     }
 
     final class Coordinator: NSObject {
         let zoomed: (Bool) -> Void
+        var doubleTapped: () -> Void
         var image: CGImage?
         weak var page: NSImageView?
         weak var scroll: NSScrollView?
 
-        init(zoomed: @escaping (Bool) -> Void) {
+        init(zoomed: @escaping (Bool) -> Void, doubleTapped: @escaping () -> Void) {
             self.zoomed = zoomed
+            self.doubleTapped = doubleTapped
         }
 
         /// The page is as wide as the reader and as tall as its artwork.
@@ -198,6 +209,7 @@ struct ZoomingPage: NSViewRepresentable {
         }
 
         @objc func doubleClick(_ gesture: NSClickGestureRecognizer) {
+            doubleTapped()
             guard let scroll, let page else { return }
             if scroll.magnification > 1.01 {
                 scroll.animator().setMagnification(1, centeredAt: NSPoint(x: page.bounds.midX, y: page.bounds.midY))

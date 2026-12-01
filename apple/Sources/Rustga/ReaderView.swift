@@ -382,7 +382,6 @@ struct ReaderView: View {
         ZStack(alignment: .top) {
             content
                 .contentShape(Rectangle())
-                .simultaneousGesture(TapGesture(count: 2).onEnded { doubleTap() })
                 .simultaneousGesture(TapGesture().onEnded { singleTap() })
 
             if showHeader {
@@ -474,7 +473,8 @@ struct ReaderView: View {
                                     PageImage(
                                         sourceID: sourceID,
                                         page: row.element,
-                                        onZoom: { zoomed in zoomedPage = zoomed }
+                                        onZoom: { zoomed in zoomedPage = zoomed },
+                                        onDoubleTap: doubleTap
                                     ) { visible in
                                         prefetch(after: visible)
                                     }
@@ -962,6 +962,9 @@ private struct PageImage: View {
     /// Tells the reader whether this page is zoomed, so the chapter holds
     /// still while a drag pans the page.
     let onZoom: (Bool) -> Void
+    /// Tells the reader that this page's zoom has begun, so the tap must not
+    /// open the chapter bar as well.
+    let onDoubleTap: () -> Void
     let onVisible: (Page) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -978,7 +981,11 @@ private struct PageImage: View {
                 // The platform scroll view zooms this page: a double tap zooms
                 // around the spot touched, the zoom is animated by the system,
                 // and a drag pans the page instead of the chapter.
-                ZoomingPage(image: image) { zoomed in onZoom(zoomed) }
+                ZoomingPage(
+                    image: image,
+                    zoomed: { zoomed in onZoom(zoomed) },
+                    doubleTapped: onDoubleTap
+                )
                     .aspectRatio(CGFloat(image.width) / CGFloat(image.height), contentMode: .fit)
                     .frame(maxWidth: CGFloat(image.width))
                     .transition(.opacity)
