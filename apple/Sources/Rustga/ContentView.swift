@@ -534,7 +534,7 @@ struct ContentView: View {
                 }
             }
             Tab(value: .stats) {
-                StatsView()
+                StatsView(onOpen: openFromStats)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             } label: {
                 tabLabel("Stats", icon: HomeTab.stats.icon, item: .stats)
@@ -558,7 +558,7 @@ struct ContentView: View {
             } else if tab == .library {
                 library
             } else if tab == .stats {
-                StatsView()
+                StatsView(onOpen: openFromStats)
                     .padding(.top, 70)
             } else {
                 downloads
@@ -694,11 +694,11 @@ struct ContentView: View {
 
                     ScrollView(.horizontal) {
                         LazyHStack(alignment: .top, spacing: 2) {
-                            ForEach(section.mangas) { manga in
+                            ForEach(Array(section.mangas.enumerated()), id: \.element.id) { index, manga in
                                 Button {
                                     open(manga)
                                 } label: {
-                                    CoverCard(manga: manga)
+                                    CoverCard(manga: manga, rank: shelfRank(section, at: index))
                                         .equatable()
                                         .frame(width: 148)
                                 }
@@ -753,6 +753,37 @@ struct ContentView: View {
         series = manga
     }
 
+    /// The library's filters, behind one button: a switch and a sort menu above
+    /// the grid read as a settings bar for the whole screen.
+    private var libraryFilter: some View {
+        let filtering = libraryUnread || libraryRecentlyUpdated
+        return Menu {
+            Toggle("Unread only", isOn: $libraryUnread)
+            Picker("Sort", selection: $libraryRecentlyUpdated) {
+                Text("Recently saved").tag(false)
+                Text("Recently updated").tag(true)
+            }
+        } label: {
+            Label("Filter", systemImage: filtering
+                  ? "line.3.horizontal.decrease.circle.fill"
+                  : "line.3.horizontal.decrease.circle")
+                .font(.callout)
+        }
+        .fixedSize()
+        .help("Unread only and sort order")
+        .accessibilityLabel("Library filters")
+    }
+
+    /// Opens a series the stats screen names, by its `SavedManga` id. A title
+    /// read without being saved has no series page to open.
+    private func openFromStats(_ key: String) {
+        guard let entry = SavedManga.list(in: savedManga).first(where: { $0.id == key }) else {
+            return
+        }
+        seriesSourceID = entry.sourceID
+        series = entry.manga
+    }
+
     private func seriesPage(_ manga: Manga) -> some View {
         let sourceID = seriesSourceID
         #if os(macOS)
@@ -765,6 +796,7 @@ struct ContentView: View {
         return SeriesView(
             manga: manga,
             sourceID: sourceID,
+            sourceName: sources.first { $0.id == sourceID }?.name,
             hero: hero,
             progress: progress,
             onReadState: { chapter, read in
@@ -807,16 +839,11 @@ struct ContentView: View {
             } else {
                 ScrollView {
                     HStack {
-                        Toggle("Unread only", isOn: $libraryUnread)
                         Spacer()
-                        Picker("Sort", selection: $libraryRecentlyUpdated) {
-                            Text("Recently saved").tag(false)
-                            Text("Recently updated").tag(true)
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.menu)
+                        libraryFilter
                     }
                     .padding(.horizontal, 20)
+                    .padding(.top, 2)
                     if libraryUnread || libraryRecentlyUpdated {
                         Text("Based on the last loaded chapter lists. Titles without chapter data stay visible.")
                             .font(.caption).foregroundStyle(.secondary)
@@ -831,20 +858,11 @@ struct ContentView: View {
                                 seriesSourceID = entry.sourceID
                                 series = entry.manga
                             } label: {
-                                VStack(alignment: .leading, spacing: 0) {
-                                    CoverCard(manga: entry.manga)
-                                        .equatable()
-                                        #if os(iOS)
-                                        .matchedTransitionSource(id: entry.id, in: seriesZoom)
-                                        #endif
-                                    if let source = sources.first(where: { $0.id == entry.sourceID }) {
-                                        Text(source.name)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                            .padding(.horizontal, 8)
-                                    }
-                                }
+                                CoverCard(manga: entry.manga)
+                                    .equatable()
+                                    #if os(iOS)
+                                    .matchedTransitionSource(id: entry.id, in: seriesZoom)
+                                    #endif
                             }
                             .buttonStyle(CardButtonStyle())
                         }
@@ -880,6 +898,7 @@ struct ContentView: View {
         let key = SavedManga(sourceID: session.sourceID, manga: session.manga).id
         return ReaderView(chapter: session.chapter, sourceID: session.sourceID,
                           mangaKey: key, mangaTitle: session.manga.title,
+                          mangaCover: session.manga.thumbnailURL,
                           chapters: session.chapters,
                           resume: session.resume) { chapter, pageIndex, finished in
             var updated = history
@@ -1302,6 +1321,34 @@ private extension View {
     }
 }
 
+/// The number the site marks a title with in a shelf: its three ranked shelves
+/// are numbered, the newest and the completed rows are not.
+private func shelfRank(_ section: MangaSection, at index: Int) -> Int? {
+    let ranked = section.title.contains("Popular") || section.title.contains("Followed")
+    return ranked ? index + 1 : nil
+}
+
+/// The site's rank chip shape: a square against the cover's top-left corner,
+/// with the bottom-right corner rounded.
+struct RankTag: Shape {
+    var radius: CGFloat = 7
+
+    func path(in rect: CGRect) -> Path {
+        let radius = min(radius, min(rect.width, rect.height) / 2)
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - radius))
+        path.addQuadCurve(
+            to: CGPoint(x: rect.maxX - radius, y: rect.maxY),
+            control: CGPoint(x: rect.maxX, y: rect.maxY)
+        )
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+        path.closeSubpath()
+        return path
+    }
+}
+
 /// Presses the whole card slightly, so choosing a title feels like touching it
 /// rather than flipping a page.
 private struct CardButtonStyle: ButtonStyle {
@@ -1316,6 +1363,8 @@ struct CoverCard: View, Equatable {
     let manga: Manga
     /// The cover participates in the series-page hero transition on macOS.
     var hero: Namespace.ID? = nil
+    /// The title's place in a ranked shelf, marked the way the site marks it.
+    var rank: Int? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -1346,8 +1395,25 @@ struct CoverCard: View, Equatable {
             .overlay {
                 CachedCover(url: manga.thumbnailURL.flatMap { URL(string: $0) })
             }
+            .overlay(alignment: .topLeading) {
+                if let rank {
+                    rankTag(rank)
+                }
+            }
             .clipped()
             .heroSource(id: manga.id, namespace: hero)
+    }
+
+    /// The site's rank chip: flush with the cover's top-left corner, with the
+    /// bottom-right corner rounded.
+    private func rankTag(_ rank: Int) -> some View {
+        Text("\(rank)")
+            .font(.caption.weight(.bold))
+            .monospacedDigit()
+            .foregroundStyle(.white)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(.black.opacity(0.7), in: RankTag())
     }
 
     private func placeholder(icon: String) -> some View {
@@ -1556,11 +1622,11 @@ private struct DiscoverView: View {
                         Text(section.title).font(.headline)
                         ScrollView(.horizontal) {
                             LazyHStack(alignment: .top, spacing: 2) {
-                                ForEach(section.mangas) { manga in
+                                ForEach(Array(section.mangas.enumerated()), id: \.element.id) { index, manga in
                                     Button {
                                         lookUp(Lookup(title: manga.title, altTitles: manga.altTitles, comickURL: URL(string: manga.url)))
                                     } label: {
-                                        CoverCard(manga: manga)
+                                        CoverCard(manga: manga, rank: shelfRank(section, at: index))
                                             .equatable()
                                             .frame(width: 148)
                                     }

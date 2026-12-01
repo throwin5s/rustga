@@ -50,6 +50,9 @@ actor ChapterListCache {
 struct SeriesView: View {
     let manga: Manga
     let sourceID: UInt64
+    /// The name of the source this series came from, which the library used to
+    /// repeat under every cover.
+    let sourceName: String?
     /// On macOS the cover is the shared element between the grid and this page.
     let hero: Namespace.ID?
     let progress: ReadingProgress?
@@ -104,6 +107,7 @@ struct SeriesView: View {
     init(
         manga: Manga,
         sourceID: UInt64,
+        sourceName: String? = nil,
         hero: Namespace.ID? = nil,
         progress: ReadingProgress?,
         onReadState: @escaping (Chapter, Bool) -> Void,
@@ -116,6 +120,7 @@ struct SeriesView: View {
     ) {
         self.manga = manga
         self.sourceID = sourceID
+        self.sourceName = sourceName
         self.hero = hero
         self.progress = progress
         self.onReadState = onReadState
@@ -404,6 +409,13 @@ struct SeriesView: View {
                         .lineLimit(3)
                         .fixedSize(horizontal: false, vertical: true)
 
+                    if let sourceName {
+                        Label(sourceName, systemImage: "square.grid.2x2")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
                     if let altTitlesLine {
                         Text(altTitlesLine)
                             .font(.caption)
@@ -441,6 +453,13 @@ struct SeriesView: View {
                     .multilineTextAlignment(.center)
                     .lineLimit(4)
                     .fixedSize(horizontal: false, vertical: true)
+
+                if let sourceName {
+                    Label(sourceName, systemImage: "square.grid.2x2")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
 
                 if let altTitlesLine {
                     Text(altTitlesLine)

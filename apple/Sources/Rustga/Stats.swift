@@ -22,6 +22,9 @@ final class ReadingStats: ObservableObject {
     /// without looking the series up again.
     @Published private(set) var titles: [String: String] = [:]
 
+    /// The cover of each series key, which is where a bar's colour comes from.
+    @Published private(set) var covers: [String: String] = [:]
+
     /// When the current interval began; nil while nothing is being read.
     private var since: Date?
     /// The series the running interval belongs to.
@@ -38,6 +41,7 @@ final class ReadingStats: ObservableObject {
     private struct Stored: Codable {
         var hours: [String: [String: Double]]
         var titles: [String: String]
+        var covers: [String: String]?
     }
 
     init() {
@@ -45,6 +49,7 @@ final class ReadingStats: ObservableObject {
         if let stored = try? JSONDecoder().decode(Stored.self, from: data) {
             hours = stored.hours
             titles = stored.titles
+            covers = stored.covers ?? [:]
         } else if let flat = try? JSONDecoder().decode([String: Double].self, from: data) {
             hours = flat.mapValues { ["": $0] }
         }
@@ -52,14 +57,25 @@ final class ReadingStats: ObservableObject {
 
     /// Begin, or resume, an interval: the reader for `manga` is on screen and
     /// the app is in front. Calling it twice changes nothing.
-    func start(manga key: String, title: String? = nil) {
+    func start(manga key: String, title: String? = nil, cover: String? = nil) {
         current = key
+        var named = false
         if let title, !title.isEmpty, titles[key] != title {
             titles[key] = title
-            write(forced: true)
+            named = true
         }
+        if let cover, !cover.isEmpty, covers[key] != cover {
+            covers[key] = cover
+            named = true
+        }
+        if named { write(forced: true) }
         guard since == nil else { return }
         since = Date()
+    }
+
+    /// The cover a series was read by, so its bars can take its colour.
+    func cover(of key: String) -> String? {
+        covers[key]
     }
 
     /// End the interval, keeping the part already read. The interval is closed,
@@ -82,6 +98,7 @@ final class ReadingStats: ObservableObject {
     func clear() {
         hours = [:]
         titles = [:]
+        covers = [:]
         since = since.map { _ in Date() }
         write(forced: true)
     }
@@ -96,34 +113,22 @@ final class ReadingStats: ObservableObject {
         hours.values.reduce(0) { $0 + ($1[key] ?? 0) }
     }
 
-    /// The bars of one span, oldest first, across every series.
+    /// The bars of one span, oldest first, each split into the series read.
     func bars(for span: StatsSpan, now: Date = Date()) -> [StatsBar] {
         let calendar = Calendar.current
-        let totals = hourTotals
         switch span {
         case .day:
-            let day = calendar.startOfDay(for: now)
-            let prefix = Self.dayKey(day) + "-"
-            var hours = [Double](repeating: 0, count: 24)
-            for (key, seconds) in totals where key.hasPrefix(prefix) {
-                guard let hour = Int(key.dropFirst(prefix.count)), (0..<24).contains(hour) else {
-                    continue
-                }
-                hours[hour] += seconds
-            }
+            let buckets = seriesBuckets(.day, now: now)
             return (0..<24).map { hour in
                 StatsBar(
                     id: "\(hour)",
                     label: hour % 6 == 0 ? Self.clock(hour) : "",
                     caption: Self.clockLabel(hour),
-                    seconds: hours[hour]
+                    slices: Self.slices(buckets[Self.hourKey(hour)])
                 )
             }
         case .week, .month:
-            var days: [String: Double] = [:]
-            for (key, seconds) in totals {
-                days[String(key.prefix(10)), default: 0] += seconds
-            }
+            let buckets = seriesBuckets(span, now: now)
             let count = span == .week ? 7 : 30
             let today = calendar.startOfDay(for: now)
             return (0..<count).reversed().map { offset in
@@ -136,14 +141,11 @@ final class ReadingStats: ObservableObject {
                         ? day.formatted(.dateTime.weekday(.narrow))
                         : (number % 5 == 0 ? "\(number)" : ""),
                     caption: day.formatted(.dateTime.weekday(.wide).day().month(.abbreviated)),
-                    seconds: days[key] ?? 0
+                    slices: Self.slices(buckets[key])
                 )
             }
         case .year:
-            var months: [String: Double] = [:]
-            for (key, seconds) in totals {
-                months[String(key.prefix(7)), default: 0] += seconds
-            }
+            let buckets = seriesBuckets(.year, now: now)
             let month = calendar.date(from: calendar.dateComponents([.year, .month], from: now)) ?? now
             return (0..<12).reversed().map { offset in
                 let start = calendar.date(byAdding: .month, value: -offset, to: month) ?? month
@@ -152,22 +154,87 @@ final class ReadingStats: ObservableObject {
                     id: key,
                     label: start.formatted(.dateTime.month(.narrow)),
                     caption: start.formatted(.dateTime.month(.wide).year()),
-                    seconds: months[key] ?? 0
+                    slices: Self.slices(buckets[key])
                 )
             }
         case .all:
-            var years: [String: Double] = [:]
-            for (key, seconds) in totals {
-                years[String(key.prefix(4)), default: 0] += seconds
+            // A single year of reading would be one solid block, so all time
+            // opens on the months of that year instead.
+            let years = seriesBuckets(.all, now: now)
+            let known = years.keys.compactMap(Int.init).sorted()
+            guard let first = known.first else { return [] }
+            if known.count <= 1 {
+                let months = monthBuckets(of: first)
+                return (0..<12).map { index in
+                    let start = calendar.date(from: DateComponents(year: first, month: index + 1)) ?? now
+                    let key = Self.monthKey(start)
+                    return StatsBar(
+                        id: key,
+                        label: start.formatted(.dateTime.month(.narrow)),
+                        caption: start.formatted(.dateTime.month(.wide).year()),
+                        slices: Self.slices(months[key])
+                    )
+                }
             }
-            let known = years.keys.compactMap(Int.init)
-            guard let first = known.min() else { return [] }
-            let last = max(known.max() ?? first, calendar.component(.year, from: now))
+            let last = max(known.last ?? first, calendar.component(.year, from: now))
             return (first...last).map { year in
-                StatsBar(id: "\(year)", label: "\(year)", caption: "\(year)",
-                         seconds: years["\(year)"] ?? 0)
+                let key = "\(year)"
+                return StatsBar(id: key, label: key, caption: key, slices: Self.slices(years[key]))
             }
         }
+    }
+
+    /// Seconds per series, keyed by the bar each reading hour falls in.
+    private func seriesBuckets(_ span: StatsSpan, now: Date) -> [String: [String: Double]] {
+        var buckets: [String: [String: Double]] = [:]
+        for (hour, books) in hours where covers(hour, span, now) {
+            let id = Self.barID(of: hour, span: span)
+            var bucket = buckets[id] ?? [:]
+            for (key, seconds) in books {
+                bucket[key, default: 0] += seconds
+            }
+            buckets[id] = bucket
+        }
+        return buckets
+    }
+
+    /// Seconds per series in each month of one year, for an all-time span that
+    /// has only that year to show.
+    private func monthBuckets(of year: Int) -> [String: [String: Double]] {
+        let prefix = String(format: "%04d-", year)
+        var buckets: [String: [String: Double]] = [:]
+        for (hour, books) in hours where hour.hasPrefix(prefix) {
+            let key = String(hour.prefix(7))
+            var bucket = buckets[key] ?? [:]
+            for (series, seconds) in books {
+                bucket[series, default: 0] += seconds
+            }
+            buckets[key] = bucket
+        }
+        return buckets
+    }
+
+    /// The bar one reading hour belongs to.
+    private static func barID(of hour: String, span: StatsSpan) -> String {
+        switch span {
+        case .day: return String(hour.suffix(2))
+        case .week, .month: return String(hour.prefix(10))
+        case .year: return String(hour.prefix(7))
+        case .all: return String(hour.prefix(4))
+        }
+    }
+
+    private static func hourKey(_ hour: Int) -> String {
+        String(format: "%02d", hour)
+    }
+
+    /// One bar's series, most read first; an untracked total is left out.
+    private static func slices(_ bucket: [String: Double]?) -> [BarSlice] {
+        guard let bucket else { return [] }
+        return bucket
+            .filter { !$0.key.isEmpty && $0.value > 0 }
+            .map { BarSlice(key: $0.key, seconds: $0.value) }
+            .sorted { $0.seconds > $1.seconds }
     }
 
     /// Time per series inside one span, most read first.
@@ -259,7 +326,8 @@ final class ReadingStats: ObservableObject {
             return
         }
         savedAt = now
-        guard let data = try? JSONEncoder().encode(Stored(hours: hours, titles: titles)) else {
+        let stored = Stored(hours: hours, titles: titles, covers: covers)
+        guard let data = try? JSONEncoder().encode(stored) else {
             return
         }
         UserDefaults.standard.set(data, forKey: Self.storageKey)
@@ -291,14 +359,101 @@ final class ReadingStats: ObservableObject {
     }
 }
 
-/// One bar of the stats graph.
+/// The colour a series is read as in the stats graph, taken from its cover so a
+/// bar names the series as well as measuring it.
+@MainActor
+final class CoverPalette {
+    static let shared = CoverPalette()
+
+    private var colors: [String: Color] = [:]
+    private var pending: [String: Task<Color?, Never>] = [:]
+
+    /// The colour of one cover, or nil while it cannot be read.
+    func color(for url: String?) async -> Color? {
+        guard let url, let link = URL(string: url) else { return nil }
+        if let cached = colors[url] { return cached }
+        if let pending = pending[url] { return await pending.value }
+        let task = Task { () -> Color? in
+            guard let image = try? await CoverCache.shared.image(for: link) else { return nil }
+            return await Task.detached(priority: .utility) { Self.average(of: image) }.value
+        }
+        pending[url] = task
+        let color = await task.value
+        pending[url] = nil
+        if let color { colors[url] = color }
+        return color
+    }
+
+    func clear() {
+        for task in pending.values { task.cancel() }
+        pending.removeAll()
+        colors.removeAll()
+    }
+
+    /// The mean of a cover's pixels, lifted a little so a dark cover still
+    /// stands out from the graph behind it.
+    nonisolated private static func average(of image: CGImage) -> Color? {
+        let side = 8
+        let bytes = side * side * 4
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: bytes, alignment: 4)
+        defer { buffer.deallocate() }
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                  data: buffer,
+                  width: side,
+                  height: side,
+                  bitsPerComponent: 8,
+                  bytesPerRow: side * 4,
+                  space: space,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return nil }
+        context.interpolationQuality = .medium
+        context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+
+        let pixels = buffer.assumingMemoryBound(to: UInt8.self)
+        var red = 0.0
+        var green = 0.0
+        var blue = 0.0
+        var counted = 0.0
+        for index in stride(from: 0, to: bytes, by: 4) {
+            let alpha = Double(pixels[index + 3]) / 255
+            guard alpha > 0.2 else { continue }
+            red += Double(pixels[index]) / 255
+            green += Double(pixels[index + 1]) / 255
+            blue += Double(pixels[index + 2]) / 255
+            counted += 1
+        }
+        guard counted > 0 else { return nil }
+        return Color(
+            red: min(red / counted + 0.1, 1),
+            green: min(green / counted + 0.1, 1),
+            blue: min(blue / counted + 0.1, 1)
+        )
+    }
+}
+
+/// One bar of the stats graph, split into the series read in it.
 struct StatsBar: Identifiable {
     let id: String
     /// Under the bar; empty where the row has no room for one.
     let label: String
     /// The span this bar covers, spelled out.
     let caption: String
+    /// The series read in this bar, most read first; empty when nothing was.
+    let slices: [BarSlice]
+
+    var seconds: Double {
+        slices.reduce(0) { $0 + $1.seconds }
+    }
+}
+
+/// One series' part of a bar, so a bar names what was read as well as how much.
+struct BarSlice: Identifiable {
+    /// The series key, whose cover colours the slice.
+    let key: String
     let seconds: Double
+
+    var id: String { key }
 }
 
 /// One series' share of the reading time in a span.
@@ -330,10 +485,16 @@ enum StatsSpan: String, CaseIterable, Identifiable {
 
 /// Reading time as a bar per hour, day, month or year, with the span chosen
 /// with a segmented switch above the graph and the same span broken down per
-/// series beneath it.
+/// series beneath it. Every bar is split into the series it was read in, drawn in
+/// the colour of that series' cover.
 struct StatsView: View {
+    /// Opens one series from a row, by its `SavedManga` id.
+    var onOpen: (String) -> Void = { _ in }
+
     @ObservedObject private var stats = ReadingStats.shared
     @State private var span: StatsSpan = .week
+    /// The cover colour of each series in the graph, by series key.
+    @State private var palette: [String: Color] = [:]
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var bars: [StatsBar] {
@@ -355,6 +516,11 @@ struct StatsView: View {
 
     private var manga: [MangaTime] {
         stats.mangaTotals(for: span)
+    }
+
+    /// The series the graph shows, so only their covers are read for colours.
+    private var graphKeys: [String] {
+        Array(Set(bars.flatMap { $0.slices.map(\.key) })).sorted()
     }
 
     var body: some View {
@@ -414,6 +580,17 @@ struct StatsView: View {
         }
         .scrollIndicators(.never)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: span)
+        .task(id: graphKeys) { await loadPalette() }
+    }
+
+    /// Reads the cover colours of the series in the graph, so a bar is drawn in
+    /// the colour of what it measured.
+    private func loadPalette() async {
+        for key in graphKeys where palette[key] == nil {
+            guard let cover = stats.cover(of: key) else { continue }
+            guard let color = await CoverPalette.shared.color(for: cover) else { continue }
+            palette[key] = color
+        }
     }
 
     private func perManga(_ rows: [MangaTime]) -> some View {
@@ -425,41 +602,80 @@ struct StatsView: View {
                 .accessibilityAddTraits(.isHeader)
 
             ForEach(rows.prefix(10)) { row in
-                HStack(spacing: 12) {
-                    Text(row.title)
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    Text(ReadingStats.duration(row.seconds))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                Button { onOpen(row.id) } label: {
+                    HStack(spacing: 12) {
+                        swatch(color(of: row.id))
+                        Text(row.title)
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        Text(ReadingStats.duration(row.seconds))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .font(.callout)
+                    .contentShape(Rectangle())
                 }
-                .font(.callout)
+                .buttonStyle(.plain)
+                .accessibilityHint("Opens the series")
             }
         }
+    }
+
+    /// A dot in a series' own colour, which ties a row to its bars.
+    private func swatch(_ color: Color) -> some View {
+        Circle()
+            .fill(color.gradient)
+            .frame(width: 9, height: 9)
+            .accessibilityHidden(true)
     }
 
     private var graph: some View {
         HStack(alignment: .bottom, spacing: bars.count > 12 ? 3 : 8) {
             ForEach(bars) { bar in
-                VStack(spacing: 0) {
-                    Spacer(minLength: 0)
-                    RoundedRectangle(cornerRadius: 3, style: .continuous)
-                        .fill(
-                            bar.seconds > 0
-                                ? Color.accentColor.gradient
-                                : Color.secondary.opacity(0.18).gradient
-                        )
-                        .frame(height: height(of: bar))
-                }
-                .frame(maxWidth: .infinity)
-                .accessibilityLabel("\(bar.caption), \(ReadingStats.duration(bar.seconds))")
+                stacked(bar)
+                    .frame(maxWidth: .infinity)
+                    .accessibilityLabel("\(bar.caption), \(ReadingStats.duration(bar.seconds))")
             }
         }
     }
 
-    private func height(of bar: StatsBar) -> CGFloat {
-        let fraction = CGFloat(bar.seconds / peak)
-        return max(bar.seconds > 0 ? 4 : 2, fraction * 186)
+    /// One bar, drawn from its bottom up in the series that were read. Every
+    /// slice is rounded on its own, so the bars look split rather than striped.
+    private func stacked(_ bar: StatsBar) -> some View {
+        VStack(spacing: 1) {
+            Spacer(minLength: 0)
+            if bar.slices.isEmpty {
+                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                    .fill(.secondary.opacity(0.18))
+                    .frame(height: 2)
+            } else {
+                ForEach(bar.slices) { slice in
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                        .fill(color(of: slice.key).gradient)
+                        .frame(height: height(of: slice))
+                }
+            }
+        }
+    }
+
+    private func height(of slice: BarSlice) -> CGFloat {
+        let fraction = CGFloat(slice.seconds / peak)
+        return max(4, fraction * 186)
+    }
+
+    private func color(of key: String) -> Color {
+        palette[key] ?? Self.fallbackColor(for: key)
+    }
+
+    /// A stable colour for a series whose cover has not been read yet, so two
+    /// series never share a colour by accident.
+    private static func fallbackColor(for key: String) -> Color {
+        var hash: UInt64 = 5381
+        for byte in key.utf8 { hash = hash &* 33 &+ UInt64(byte) }
+        return Color(hue: Double(hash % 360) / 360, saturation: 0.5, brightness: 0.72)
     }
 
     private var labels: some View {
