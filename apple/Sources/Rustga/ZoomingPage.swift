@@ -1,225 +1,108 @@
 import SwiftUI
-#if os(iOS)
-import UIKit
-#else
-import AppKit
-#endif
 
-/// A page drawn by the platform's own scroll view, which does the zooming.
+/// A page that zooms about the spot it is tapped on.
 ///
-/// A double tap zooms around the spot that was tapped, the system animates the
-/// zoom at the display's refresh rate, and a drag pans the zoomed page. At fit
-/// the page fills its row like any other and leaves the reader to scroll the
-/// chapter, so nothing follows the finger sideways.
-#if os(iOS)
-struct ZoomingPage: UIViewRepresentable {
+/// The page is scaled about that spot itself and moved by an offset that keeps
+/// the spot under the finger, so the artwork grows where it was touched. A scale
+/// and an offset are both animatable, which is what makes the zoom ease into
+/// place rather than jump. A page that is not zoomed is drawn exactly as before.
+struct ZoomingPage: View {
     let image: CGImage
     /// Whether the page is zoomed, so the reader can hold its scrolling still
     /// while a drag pans the page.
     let zoomed: (Bool) -> Void
-    /// Called when the page's zoom begins, so the tap does not open the bar.
+    /// Called when the page's zoom begins, so the tap that began it does not
+    /// open the chapter bar as well.
     let doubleTapped: () -> Void
 
-    func makeUIView(context: Context) -> PageScrollView {
-        let scroll = PageScrollView()
-        scroll.delegate = context.coordinator
-        scroll.minimumZoomScale = 1
-        scroll.maximumZoomScale = 3
-        scroll.bouncesZoom = false
-        scroll.bounces = false
-        scroll.showsVerticalScrollIndicator = false
-        scroll.showsHorizontalScrollIndicator = false
-        scroll.isScrollEnabled = false
-        scroll.contentInsetAdjustmentBehavior = .never
-        scroll.backgroundColor = .clear
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// 1 fits the page to its row; a double tap zooms into the spot tapped.
+    @State private var scale: CGFloat = 1
+    /// The spot inside the page that the scale is anchored at.
+    @State private var anchor = UnitPoint.center
+    /// How far a zoomed page is moved to reach its edges.
+    @State private var pan: CGSize = .zero
+    /// The offset a drag started from.
+    @State private var panStart: CGSize = .zero
+    /// The size the page is drawn at, which limits how far it can be moved.
+    @State private var drawn: CGSize = .zero
 
-        let page = UIImageView(image: UIImage(cgImage: image))
-        page.contentMode = .scaleAspectFill
-        page.clipsToBounds = true
-        page.isUserInteractionEnabled = true
-        scroll.addSubview(page)
-        context.coordinator.page = page
-        context.coordinator.scroll = scroll
-        scroll.onLayout = { [weak coordinator = context.coordinator] width in
-            coordinator?.fit(width: width)
-        }
-
-        let doubleTap = UITapGestureRecognizer(
-            target: context.coordinator,
-            action: #selector(Coordinator.doubleTap(_:))
-        )
-        doubleTap.numberOfTapsRequired = 2
-        doubleTap.cancelsTouchesInView = false
-        doubleTap.delaysTouchesEnded = false
-        page.addGestureRecognizer(doubleTap)
-        context.coordinator.doubleTapped = doubleTapped
-        return scroll
-    }
-
-    func updateUIView(_ scroll: PageScrollView, context: Context) {
-        context.coordinator.image = image
-        context.coordinator.fit(width: scroll.bounds.width)
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(zoomed: zoomed, doubleTapped: doubleTapped)
-    }
-
-    /// A scroll view that says how wide it is when it is laid out, so the page
-    /// is fitted to the reader as soon as there is a width to fit it to.
-    final class PageScrollView: UIScrollView {
-        var onLayout: ((CGFloat) -> Void)?
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            onLayout?(bounds.width)
-        }
-    }
-
-    final class Coordinator: NSObject, UIScrollViewDelegate {
-        let zoomed: (Bool) -> Void
-        var doubleTapped: () -> Void
-        var image: CGImage?
-        weak var page: UIImageView?
-        weak var scroll: UIScrollView?
-
-        init(zoomed: @escaping (Bool) -> Void, doubleTapped: @escaping () -> Void) {
-            self.zoomed = zoomed
-            self.doubleTapped = doubleTapped
-        }
-
-        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
-            page
-        }
-
-        /// The page is as wide as the reader and as tall as its artwork, so the
-        /// chapter scrolls through it like any other page.
-        func fit(width: CGFloat) {
-            guard let image, width > 0, image.width > 0, let page, let scroll else { return }
-            let height = width * CGFloat(image.height) / CGFloat(image.width)
-            let size = CGSize(width: width, height: height)
-            if page.frame.size != size {
-                page.frame = CGRect(origin: .zero, size: size)
-                scroll.contentSize = size
+    var body: some View {
+        Image(decorative: image, scale: 1)
+            .resizable()
+            .scaledToFit()
+            // A page is drawn no wider than its own pixel width, in points:
+            // the size a browser gives the same file. The window is wider than
+            // the artwork on a desktop, and filling it blew a webtoon strip up
+            // until its line work went soft and the panel felt zoomed in.
+            .frame(maxWidth: CGFloat(image.width))
+            .frame(maxWidth: .infinity)
+            .onGeometryChange(for: CGSize.self) { proxy in
+                proxy.size
+            } action: { _, size in
+                drawn = size
             }
-            centre()
-        }
-
-        func scrollViewDidZoom(_ scrollView: UIScrollView) {
-            let zooming = scrollView.zoomScale > 1.01
-            scrollView.isScrollEnabled = zooming
-            zoomed(zooming)
-            centre()
-        }
-
-        /// A zoomed page is centred, so both of its edges can be reached by
-        /// panning instead of one of them sitting out of reach.
-        private func centre() {
-            guard let scroll, let page else { return }
-            let x = max(0, (scroll.bounds.width - page.frame.width) / 2)
-            let y = max(0, (scroll.bounds.height - page.frame.height) / 2)
-            let inset = UIEdgeInsets(top: y, left: x, bottom: y, right: x)
-            if scroll.contentInset != inset { scroll.contentInset = inset }
-        }
-
-        @objc func doubleTap(_ gesture: UITapGestureRecognizer) {
-            doubleTapped()
-            guard let scroll, let page else { return }
-            guard scroll.zoomScale <= 1.01 else {
-                scroll.setZoomScale(1, animated: true)
-                return
-            }
-            let point = gesture.location(in: page)
-            let size = CGSize(width: scroll.bounds.width / 2, height: scroll.bounds.height / 2)
-            let rect = CGRect(
-                x: point.x - size.width / 2,
-                y: point.y - size.height / 2,
-                width: size.width,
-                height: size.height
+            .scaleEffect(scale, anchor: anchor)
+            .offset(pan)
+            // Only a zoomed page is wider or taller than its row, so only it
+            // pays for an offscreen clip; a page that fits is drawn as always.
+            .clipped(when: scale > 1)
+            .simultaneousGesture(
+                SpatialTapGesture(count: 2).onEnded { value in
+                    doubleTapped()
+                    zoom(at: value.location)
+                }
             )
-            scroll.zoom(to: rect, animated: true)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 12)
+                    .onChanged { value in
+                        guard scale > 1 else { return }
+                        pan = limited(CGSize(width: panStart.width + value.translation.width,
+                                            height: panStart.height + value.translation.height))
+                    }
+                    .onEnded { _ in panStart = pan },
+                // A page that is not zoomed has nothing to drag, so the
+                // chapter keeps the gesture to itself.
+                including: scale > 1 ? .all : .none
+            )
+    }
+
+    /// A double tap zooms into the spot that was tapped and another one fits
+    /// the page again.
+    private func zoom(at point: CGPoint) {
+        let next: CGFloat = scale > 1 ? 1 : 2
+        let origin = drawn.width > 0 && drawn.height > 0
+            ? UnitPoint(x: min(max(point.x / drawn.width, 0), 1),
+                        y: min(max(point.y / drawn.height, 0), 1))
+            : .center
+        withAnimation(reduceMotion ? nil : .smooth(duration: 0.35)) {
+            scale = next
+            anchor = next == 1 ? .center : origin
+            pan = .zero
+        }
+        panStart = .zero
+        zoomed(next > 1)
+    }
+
+    /// A zoomed page moves only as far as its own edges, so it cannot be
+    /// dragged off its row and leave an empty half behind.
+    private func limited(_ offset: CGSize) -> CGSize {
+        let width = max(0, drawn.width * (scale - 1) / 2)
+        let height = max(0, drawn.height * (scale - 1) / 2)
+        return CGSize(width: min(max(offset.width, -width), width),
+                      height: min(max(offset.height, -height), height))
+    }
+}
+
+private extension View {
+    /// Clips a view only when it overflows its own frame, so the usual page
+    /// never pays for an offscreen pass.
+    @ViewBuilder
+    func clipped(when clipping: Bool) -> some View {
+        if clipping {
+            clipped()
+        } else {
+            self
         }
     }
 }
-#else
-struct ZoomingPage: NSViewRepresentable {
-    let image: CGImage
-    /// Whether the page is zoomed, so the reader can hold its scrolling still
-    /// while a drag pans the page.
-    let zoomed: (Bool) -> Void
-    /// Called when the page's zoom begins, so the tap does not open the bar.
-    let doubleTapped: () -> Void
-
-    func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
-        scroll.drawsBackground = false
-        scroll.hasVerticalScroller = false
-        scroll.hasHorizontalScroller = false
-        scroll.borderType = .noBorder
-        scroll.allowsMagnification = true
-        scroll.minMagnification = 1
-        scroll.maxMagnification = 3
-
-        let page = NSImageView()
-        page.image = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
-        page.imageScaling = .scaleProportionallyUpOrDown
-        page.wantsLayer = true
-        scroll.documentView = page
-        context.coordinator.page = page
-        context.coordinator.scroll = scroll
-
-        let doubleClick = NSClickGestureRecognizer(
-            target: context.coordinator,
-            action: #selector(Coordinator.doubleClick(_:))
-        )
-        doubleClick.numberOfClicksRequired = 2
-        page.addGestureRecognizer(doubleClick)
-        context.coordinator.doubleTapped = doubleTapped
-        return scroll
-    }
-
-    func updateNSView(_ scroll: NSScrollView, context: Context) {
-        context.coordinator.image = image
-        context.coordinator.fit()
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(zoomed: zoomed, doubleTapped: doubleTapped)
-    }
-
-    final class Coordinator: NSObject {
-        let zoomed: (Bool) -> Void
-        var doubleTapped: () -> Void
-        var image: CGImage?
-        weak var page: NSImageView?
-        weak var scroll: NSScrollView?
-
-        init(zoomed: @escaping (Bool) -> Void, doubleTapped: @escaping () -> Void) {
-            self.zoomed = zoomed
-            self.doubleTapped = doubleTapped
-        }
-
-        /// The page is as wide as the reader and as tall as its artwork.
-        func fit() {
-            guard let image, let scroll, let page, image.width > 0 else { return }
-            let width = scroll.contentSize.width
-            guard width > 0 else { return }
-            let height = width * CGFloat(image.height) / CGFloat(image.width)
-            page.frame = NSRect(x: 0, y: 0, width: width, height: height)
-        }
-
-        @objc func doubleClick(_ gesture: NSClickGestureRecognizer) {
-            doubleTapped()
-            guard let scroll, let page else { return }
-            if scroll.magnification > 1.01 {
-                scroll.animator().setMagnification(1, centeredAt: NSPoint(x: page.bounds.midX, y: page.bounds.midY))
-                zoomed(false)
-                return
-            }
-            let point = gesture.location(in: page)
-            scroll.animator().setMagnification(2, centeredAt: point)
-            zoomed(true)
-        }
-    }
-}
-#endif

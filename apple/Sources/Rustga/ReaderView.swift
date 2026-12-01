@@ -307,9 +307,6 @@ struct ReaderView: View {
     @State private var scrubbing = false
     /// The next chapter failed to open; the current pages stay readable.
     @State private var nextFailure: String?
-    /// A page is zoomed, so the chapter holds still while a drag pans that
-    /// page instead of scrolling the chapter sideways.
-    @State private var zoomedPage = false
     /// A single tap waits for a possible double tap before it opens the bar.
     @State private var tapTask: Task<Void, Never>?
     /// When the pages last moved, so a tap that stops a scroll is not a tap on
@@ -382,6 +379,7 @@ struct ReaderView: View {
         ZStack(alignment: .top) {
             content
                 .contentShape(Rectangle())
+                .simultaneousGesture(TapGesture(count: 2).onEnded { doubleTap() })
                 .simultaneousGesture(TapGesture().onEnded { singleTap() })
 
             if showHeader {
@@ -470,12 +468,7 @@ struct ReaderView: View {
                                     if row.offset == 0, segment.id != firstSegmentID {
                                         chapterDivider(segment.chapter)
                                     }
-                                    PageImage(
-                                        sourceID: sourceID,
-                                        page: row.element,
-                                        onZoom: { zoomed in zoomedPage = zoomed },
-                                        onDoubleTap: doubleTap
-                                    ) { visible in
+                                    PageImage(sourceID: sourceID, page: row.element) { visible in
                                         prefetch(after: visible)
                                     }
                                 }
@@ -484,9 +477,6 @@ struct ReaderView: View {
                     }
                     .scrollTargetLayout()
                 }
-                // A zoomed page pans with the finger, so the chapter waits
-                // until the page is fitted again.
-                .scrollDisabled(zoomedPage)
                 .scrollPosition(id: $visiblePage, anchor: .top)
                 .scrollIndicators(.never)
                 .onScrollPhaseChange { _, phase in
@@ -691,8 +681,8 @@ struct ReaderView: View {
         }
     }
 
-    /// A double tap is the page's zoom, so the tap it began must not open the
-    /// bar as well.
+    /// A double tap zooms the page it landed on, so the tap it began must not
+    /// open the bar as well.
     private func doubleTap() {
         lastDoubleTap = Date()
         tapTask?.cancel()
@@ -897,7 +887,6 @@ struct ReaderView: View {
             showing = requested
             userScrolling = false
             appending = false
-            zoomedPage = false
             let startingPage = resume?.chapter.id == requested.id ? resume?.page(in: loaded) : loaded.first
             resume = nil
             visiblePage = startingPage?.id
@@ -959,12 +948,6 @@ struct ReaderView: View {
 private struct PageImage: View {
     let sourceID: UInt64
     let page: Page
-    /// Tells the reader whether this page is zoomed, so the chapter holds
-    /// still while a drag pans the page.
-    let onZoom: (Bool) -> Void
-    /// Tells the reader that this page's zoom has begun, so the tap must not
-    /// open the chapter bar as well.
-    let onDoubleTap: () -> Void
     let onVisible: (Page) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -978,16 +961,7 @@ private struct PageImage: View {
     var body: some View {
         Group {
             if let image {
-                // The platform scroll view zooms this page: a double tap zooms
-                // around the spot touched, the zoom is animated by the system,
-                // and a drag pans the page instead of the chapter.
-                ZoomingPage(
-                    image: image,
-                    zoomed: { zoomed in onZoom(zoomed) },
-                    doubleTapped: onDoubleTap
-                )
-                    .aspectRatio(CGFloat(image.width) / CGFloat(image.height), contentMode: .fit)
-                    .frame(maxWidth: CGFloat(image.width))
+                ZoomingPage(image: image, zoomed: { _ in }, doubleTapped: {})
                     .transition(.opacity)
             } else if let failed {
                 VStack(spacing: 8) {
@@ -1020,9 +994,6 @@ private struct PageImage: View {
             }
             onVisible(page)
         }
-        // A zoomed page that scrolls away must not leave the chapter frozen,
-        // so it reports itself fitted again.
-        .onDisappear { onZoom(false) }
         .task(id: "\(page.id)#\(attempt)") { await load() }
     }
 
