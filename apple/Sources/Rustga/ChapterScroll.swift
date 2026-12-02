@@ -20,12 +20,16 @@ struct ChapterPageFrames: Equatable {
     }
 
     /// The page at the top of a window scrolled to `y`.
+    ///
+    /// The pages are laid out lazily, so the ones below the window can be
+    /// measured as well: the top page is the first one that is not entirely
+    /// above the window, not the last one that is.
     func page(at y: CGFloat) -> String? {
         var topmost: (String, CGRect)?
         for (page, frame) in frames {
             guard frame.maxY > y + 1 else { continue }
             if let current = topmost {
-                if frame.minY > current.1.minY { topmost = (page, frame) }
+                if frame.minY < current.1.minY { topmost = (page, frame) }
             } else {
                 topmost = (page, frame)
             }
