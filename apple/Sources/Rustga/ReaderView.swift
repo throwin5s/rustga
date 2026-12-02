@@ -82,47 +82,87 @@ private enum PageImageError: LocalizedError {
 }
 
 private enum PageDecoder {
+    /// The width a page is fitted at, in pixels. A zoomed reader decodes its
+    /// pages wider than this, so a page shown at 2× is drawn from the file's
+    /// own pixels rather than from its fitted decode blown up.
+    static let fittedWidth = 1600
+
+    /// One page decoded at the width asked for, with the width it is fitted
+    /// at, which the reader lays the page out at times its zoom.
+    struct Decoded {
+        let image: CGImage
+        let fittedWidth: CGFloat
+    }
+
     /// A page is scaled down by its width, never by its long edge. A webtoon
     /// page is one tall strip (800 × 13 000 in this reader's page cache), so a
     /// cap on the long edge left a 98-pixel-wide picture that the reader then
     /// stretched across the window. `maxPixels` bounds one page's memory
     /// instead of its height, and nothing is scaled up past the file's size.
+    ///
+    /// A zoomed page is decoded wider here rather than drawn from its fitted
+    /// decode, which the zoom had blown up until the artwork went soft. The
+    /// fitted width is measured beside it, because a zoomed page is laid out
+    /// at that width times the zoom, and a wider decode must not resize the
+    /// chapter around it.
     nonisolated static func downsample(
         _ data: Data,
-        maxWidth: Int = 1600,
+        maxWidth: Int = fittedWidth,
         maxPixels: Int = 12_000_000
-    ) -> CGImage? {
+    ) -> Decoded? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let page = pixels(source)
+        let fitted = page.map {
+            CGFloat($0.width * scale(for: $0, maxWidth: Self.fittedWidth, maxPixels: maxPixels))
+        } ?? CGFloat(Self.fittedWidth)
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: thumbnailLimit(source, width: maxWidth, pixels: maxPixels),
+            kCGImageSourceThumbnailMaxPixelSize: page.map {
+                thumbnailLimit(for: $0, maxWidth: maxWidth, maxPixels: maxPixels)
+            } ?? maxWidth,
             kCGImageSourceShouldCacheImmediately: true,
         ]
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             return nil
         }
-        return normalized(image)
+        return Decoded(image: normalized(image), fittedWidth: fitted)
+    }
+
+    /// The page's own pixel size, which the file's headers give.
+    nonisolated private static func pixels(_ source: CGImageSource) -> CGSize? {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+              width > 0, height > 0 else { return nil }
+        return CGSize(width: width, height: height)
+    }
+
+    /// The scale a page is reduced by to be `maxWidth` pixels wide, which also
+    /// keeps it inside one page's pixel budget and never scales it up.
+    nonisolated private static func scale(
+        for page: CGSize,
+        maxWidth: Int,
+        maxPixels: Int
+    ) -> Double {
+        var scale = min(1, Double(maxWidth) / Double(page.width))
+        let budget = Double(maxPixels) / (page.width * page.height)
+        if scale * scale > budget {
+            scale = budget.squareRoot()
+        }
+        return scale
     }
 
     /// The box to fit a page into. ImageIO caps the thumbnail's *long* edge, so
     /// the longer of the two sides the page should end up with is what has to
     /// be handed over for the width to be the side that limits it.
     nonisolated private static func thumbnailLimit(
-        _ source: CGImageSource,
-        width maxWidth: Int,
-        pixels maxPixels: Int
+        for page: CGSize,
+        maxWidth: Int,
+        maxPixels: Int
     ) -> Int {
-        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
-              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
-              width > 0, height > 0 else { return maxWidth }
-        var scale = min(1, Double(maxWidth) / width)
-        let budget = Double(maxPixels) / (width * height)
-        if scale * scale > budget {
-            scale = budget.squareRoot()
-        }
-        return max(1, Int((max(width, height) * scale).rounded()))
+        let scale = scale(for: page, maxWidth: maxWidth, maxPixels: maxPixels)
+        return max(1, Int((max(page.width, page.height) * scale).rounded()))
     }
 
     /// Page files come from many different scanlation tools. Drawing each one
@@ -157,8 +197,9 @@ final class PageImages {
 
     private let images = NSCache<NSString, CGImage>()
     private var tasks: [String: Entry] = [:]
-    /// The pixel size of each decoded page, so a page that is still loading
-    /// can hold the height its image will have.
+    /// The size each page is fitted at, so a page that is still loading can
+    /// hold the height its image will have and a zoomed page is still laid out
+    /// at the width the zoom multiplies.
     private var sizes: [String: CGSize] = [:]
 
     private struct Entry {
@@ -171,32 +212,41 @@ final class PageImages {
         images.countLimit = 16
     }
 
-    func cachedImage(sourceID: UInt64, page: Page) -> CGImage? {
-        images.object(forKey: Self.key(sourceID: sourceID, page: page) as NSString)
+    /// The page decoded at `width`, or nil until it has been decoded. The
+    /// fitted decode is what a page is read at; a zoomed page is decoded again
+    /// wider and both are kept, so fitting it back to the window is instant.
+    func cachedImage(sourceID: UInt64, page: Page, width: Int = PageDecoder.fittedWidth) -> CGImage? {
+        images.object(forKey: Self.key(sourceID: sourceID, page: page, width: width) as NSString)
     }
 
-    /// The size a decoded page has, or nil until it has been decoded.
+    /// The size a page is fitted at, or nil until it has been decoded.
     func size(sourceID: UInt64, page: Page) -> CGSize? {
-        sizes[Self.key(sourceID: sourceID, page: page)]
+        sizes[Self.pageKey(sourceID: sourceID, page: page)]
     }
 
-    func image(sourceID: UInt64, page: Page) async throws -> CGImage {
-        let key = Self.key(sourceID: sourceID, page: page)
+    func image(
+        sourceID: UInt64,
+        page: Page,
+        width: Int = PageDecoder.fittedWidth
+    ) async throws -> CGImage {
+        let key = Self.key(sourceID: sourceID, page: page, width: width)
         if let cached = images.object(forKey: key as NSString) { return cached }
         if let pending = tasks[key] { return try await pending.task.value }
-        return try await makeTask(sourceID: sourceID, page: page, key: key, priority: .userInitiated).value
+        return try await makeTask(sourceID: sourceID, page: page, key: key,
+                                  width: width, priority: .userInitiated).value
     }
 
-    /// Starts the next pages ahead of the reader. Tasks coalesce with the
-    /// visible card, and the cap keeps fast scrolling from queuing an entire
-    /// chapter of decodes while still leaving room for the next chapter's
-    /// first pages.
+    /// Starts the next pages ahead of the reader, at the width they are fitted
+    /// to. Tasks coalesce with the visible card, and the cap keeps fast
+    /// scrolling from queuing an entire chapter of decodes while still leaving
+    /// room for the next chapter's first pages.
     func prefetch(sourceID: UInt64, pages: [Page]) {
         for page in pages {
             guard tasks.count < 12 else { break }
-            let key = Self.key(sourceID: sourceID, page: page)
+            let key = Self.key(sourceID: sourceID, page: page, width: PageDecoder.fittedWidth)
             if images.object(forKey: key as NSString) != nil || tasks[key] != nil { continue }
-            _ = makeTask(sourceID: sourceID, page: page, key: key, priority: .utility)
+            _ = makeTask(sourceID: sourceID, page: page, key: key,
+                         width: PageDecoder.fittedWidth, priority: .utility)
         }
     }
 
@@ -211,6 +261,7 @@ final class PageImages {
         sourceID: UInt64,
         page: Page,
         key: String,
+        width: Int,
         priority: TaskPriority
     ) -> Task<CGImage, Error> {
         let id = UUID()
@@ -222,13 +273,13 @@ final class PageImages {
             }
 
             await DecodeSlots.shared.acquire()
-            let decoded: CGImage
+            let decoded: PageDecoder.Decoded
             do {
                 try Task.checkCancellation()
                 let data = try await PageCache.shared.data(sourceID: sourceID, page: page)
                 try Task.checkCancellation()
                 let image = await Task.detached(priority: .userInitiated) {
-                    PageDecoder.downsample(data)
+                    PageDecoder.downsample(data, maxWidth: width)
                 }.value
                 try Task.checkCancellation()
                 guard let image else { throw PageImageError.notAnImage }
@@ -238,16 +289,32 @@ final class PageImages {
                 throw error
             }
             await DecodeSlots.shared.release()
-            self?.images.setObject(decoded, forKey: key as NSString, cost: decoded.bytesPerRow * decoded.height)
-            self?.sizes[key] = CGSize(width: decoded.width, height: decoded.height)
-            return decoded
+            if let self {
+                let image = decoded.image
+                self.images.setObject(image, forKey: key as NSString,
+                                      cost: image.bytesPerRow * image.height)
+                // The page is fitted at the same width however wide it was
+                // decoded, so a zoom keeps the chapter's layout as it was.
+                if image.width > 0 {
+                    let aspect = CGFloat(image.height) / CGFloat(image.width)
+                    self.sizes[Self.pageKey(sourceID: sourceID, page: page)] = CGSize(
+                        width: decoded.fittedWidth,
+                        height: (decoded.fittedWidth * aspect).rounded()
+                    )
+                }
+            }
+            return decoded.image
         }
         tasks[key] = Entry(id: id, task: task)
         return task
     }
 
-    private static func key(sourceID: UInt64, page: Page) -> String {
+    private static func pageKey(sourceID: UInt64, page: Page) -> String {
         "\(sourceID):\(page.id)"
+    }
+
+    private static func key(sourceID: UInt64, page: Page, width: Int) -> String {
+        "\(pageKey(sourceID: sourceID, page: page)):\(width)"
     }
 }
 
@@ -608,7 +675,8 @@ struct ReaderView: View {
                             chapterDivider(segment.chapter)
                         }
                         PageImage(sourceID: sourceID, page: row.element,
-                                  zoom: layoutZoom, viewport: viewport) { visible in
+                                  zoom: layoutZoom, decodeZoom: zoom,
+                                  viewport: viewport) { visible in
                             prefetch(after: visible)
                         }
                         // Where the page sits in the chapter, so the reader knows
@@ -1104,6 +1172,11 @@ private struct PageImage: View {
     /// 1 fits the pages to the window; the reader's double click zooms every
     /// page of the chapter by this much, not only the one clicked.
     let zoom: CGFloat
+    /// The zoom the page is shown at, which is the reader's own on a phone and
+    /// the chapter scroll view's magnification on a desktop. A page decoded
+    /// only as wide as it is fitted is blown up by a zoom until its line work
+    /// goes soft, so a zoomed page is decoded again, this much wider.
+    let decodeZoom: CGFloat
     /// The window's own size, which zoom multiplies.
     let viewport: CGSize
     let onVisible: (Page) -> Void
@@ -1112,25 +1185,42 @@ private struct PageImage: View {
     @State private var image: CGImage?
     @State private var failed: String?
     @State private var attempt = 0
-    /// The page's pixel size while its image is still loading, so the row keeps
-    /// its height and a page that arrives never moves the reader.
+    /// The size the page is fitted at while its image is still loading, so the
+    /// row keeps its height and a page that arrives never moves the reader. A
+    /// sharper decode leaves it unchanged.
     @State private var expected: CGSize?
+
+    /// The zoom counted in whole steps, so a pinch that settles between two of
+    /// them does not decode every page of the chapter again for each step.
+    private var step: Int {
+        max(1, min(Int(decodeZoom.rounded()), 4))
+    }
+
+    /// The width to decode the page at for the zoom it is shown at.
+    private var decodeWidth: Int {
+        PageDecoder.fittedWidth * step
+    }
+
+    /// The width the page is drawn at: the width it is fitted at, times the
+    /// zoom. A sharper decode is drawn into that same width, so the chapter is
+    /// laid out exactly as it was and only its pixels get finer. A page is also
+    /// drawn no wider than this in points, the size a browser gives the same
+    /// file: the window is wider than the artwork on a desktop, and filling it
+    /// blew a webtoon strip up until its line work went soft.
+    private var drawnWidth: CGFloat? {
+        expected.map { $0.width * zoom }
+    }
 
     var body: some View {
         Group {
             if let image {
                 Image(decorative: image, scale: 1)
-                    // A magnified page is drawn from the pixels it was decoded
-                    // at, so smoothing them reads better than hard edges.
+                    // A page is drawn from the pixels it was decoded at, so
+                    // smoothing them at this size reads better than hard edges.
                     .interpolation(.high)
                     .resizable()
                     .scaledToFit()
-                    // A page is drawn no wider than its own pixel width, in
-                    // points: the size a browser gives the same file. The
-                    // window is wider than the artwork on a desktop, and
-                    // filling it blew a webtoon strip up until its line work
-                    // went soft and the panel felt zoomed in.
-                    .frame(maxWidth: CGFloat(image.width) * zoom)
+                    .frame(maxWidth: drawnWidth)
                     .transition(.opacity)
             } else if let failed {
                 VStack(spacing: 8) {
@@ -1149,7 +1239,7 @@ private struct PageImage: View {
                 // already the right size and the image appears in place.
                 Color.clear
                     .aspectRatio(expected.width / max(expected.height, 1), contentMode: .fit)
-                    .frame(maxWidth: expected.width * zoom)
+                    .frame(maxWidth: drawnWidth)
             } else {
                 ProgressView()
                     .frame(maxWidth: .infinity, minHeight: 180)
@@ -1166,25 +1256,31 @@ private struct PageImage: View {
             }
             onVisible(page)
         }
-        .task(id: "\(page.id)#\(attempt)") { await load() }
+        // The zoom is part of the task's id, so a page shown at 2× is decoded
+        // again, wider: the fitted page on screen stays until it is here.
+        .task(id: "\(page.id)#\(attempt)#\(step)") { await load() }
     }
 
     private func load() async {
         failed = nil
-        if let cached = PageImages.shared.cachedImage(sourceID: sourceID, page: page) {
+        let width = decodeWidth
+        if let cached = PageImages.shared.cachedImage(sourceID: sourceID, page: page, width: width) {
+            expected = PageImages.shared.size(sourceID: sourceID, page: page) ?? expected
             image = cached
             return
         }
         do {
-            let decoded = try await PageImages.shared.image(sourceID: sourceID, page: page)
+            let decoded = try await PageImages.shared.image(sourceID: sourceID, page: page, width: width)
             guard !Task.isCancelled else { return }
-            expected = CGSize(width: decoded.width, height: decoded.height)
+            expected = PageImages.shared.size(sourceID: sourceID, page: page) ?? expected
             withAnimation(reduceMotion ? nil : .easeIn(duration: 0.2)) {
                 image = decoded
             }
         } catch {
             guard !Task.isCancelled else { return }
-            failed = error.localizedDescription
+            // A fitted page that is already on screen stays when a wider decode
+            // for a zoom fails.
+            if image == nil { failed = error.localizedDescription }
         }
     }
 }
