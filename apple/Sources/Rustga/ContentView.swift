@@ -150,6 +150,11 @@ private struct TabBar: View {
         } label: {
             Label(item.rawValue, systemImage: item == .discover ? discoverIcon : item.icon)
                 .font(.callout)
+                // The search bar beside the switch can ask for room, and a
+                // label that gives it up breaks mid-word; the switch keeps its
+                // own size instead.
+                .lineLimit(1)
+                .fixedSize()
                 .foregroundStyle(selection == item ? Color.primary : Color.secondary)
                 .scaleEffect(hovered == item ? 1.06 : 1)
                 .padding(.horizontal, 11)
@@ -551,18 +556,24 @@ struct ContentView: View {
         }
         #else
         ZStack(alignment: .top) {
-            if tab == .browse {
-                browse
-            } else if tab == .discover {
-                discoverView
-            } else if tab == .library {
-                library
-            } else if tab == .stats {
-                StatsView(onOpen: openFromStats)
-                    .padding(.top, 70)
-            } else {
-                downloads
+            // The tab switch sits at the top of the window, so the screen
+            // under it has to fill that height even when it holds only an
+            // empty state; otherwise the switch floats to the middle.
+            Group {
+                if tab == .browse {
+                    browse
+                } else if tab == .discover {
+                    discoverView
+                } else if tab == .library {
+                    library
+                } else if tab == .stats {
+                    StatsView(onOpen: openFromStats)
+                        .padding(.top, 70)
+                } else {
+                    downloads
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
             // Top alignment keeps the tab switch at a fixed height while the
             // search bar comes and goes.
@@ -1097,12 +1108,13 @@ struct ContentView: View {
 
             Picker("Source", selection: $selection) {
                 ForEach(sources) { source in
-                    Text(source.browseOnly ? "\(source.name) · Web only" : source.name).tag(source.id)
+                    Text(source.browseOnly ? "\(source.name) · Web" : source.name).tag(source.id)
                 }
             }
             .labelsHidden()
             .pickerStyle(.menu)
-            .frame(maxWidth: 136)
+            .frame(minWidth: 118, maxWidth: 178)
+            .help(sourceName)
             .disabled(sources.isEmpty)
 
             #if os(macOS)

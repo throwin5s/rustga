@@ -15,7 +15,7 @@
 		A00000000000000000000025 /* SeriesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000015 /* SeriesView.swift */; };
 		A00000000000000000000026 /* Tracking.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000016 /* Tracking.swift */; };
 		A00000000000000000000027 /* Stats.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000017 /* Stats.swift */; };
-		A00000000000000000000028 /* ZoomingPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000018 /* ZoomingPage.swift */; };
+		A00000000000000000000028 /* ChapterScroll.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000018 /* ChapterScroll.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -28,7 +28,7 @@
 		A00000000000000000000015 /* SeriesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SeriesView.swift; sourceTree = "<group>"; };
 		A00000000000000000000016 /* Tracking.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tracking.swift; sourceTree = "<group>"; };
 		A00000000000000000000017 /* Stats.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Stats.swift; sourceTree = "<group>"; };
-		A00000000000000000000018 /* ZoomingPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoomingPage.swift; sourceTree = "<group>"; };
+		A00000000000000000000018 /* ChapterScroll.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChapterScroll.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -69,7 +69,7 @@
 				A00000000000000000000015 /* SeriesView.swift */,
 				A00000000000000000000016 /* Tracking.swift */,
 				A00000000000000000000017 /* Stats.swift */,
-				A00000000000000000000018 /* ZoomingPage.swift */,
+				A00000000000000000000018 /* ChapterScroll.swift */,
 			);
 			path = Sources/Rustga;
 			sourceTree = "<group>";
@@ -150,7 +150,7 @@
 				A00000000000000000000025 /* SeriesView.swift in Sources */,
 				A00000000000000000000026 /* Tracking.swift in Sources */,
 				A00000000000000000000027 /* Stats.swift in Sources */,
-				A00000000000000000000028 /* ZoomingPage.swift in Sources */,
+				A00000000000000000000028 /* ChapterScroll.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
