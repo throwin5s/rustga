@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RustgaCore
 
@@ -18,11 +19,22 @@ struct SourceRow: Decodable, Identifiable, Hashable {
 }
 
 /// One named shelf from a source that publishes several homepage feeds.
-struct MangaSection: Decodable, Identifiable {
+struct MangaSection: Codable, Identifiable {
     let title: String
     let mangas: [Manga]
 
     var id: String { title }
+}
+
+/// One listing page, with the source's own signal that another page exists.
+struct MangaPage: Codable {
+    let mangas: [Manga]
+    let hasNextPage: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case mangas
+        case hasNextPage = "has_next_page"
+    }
 }
 
 /// Mirrors the core's `Manga`. It round-trips: the core needs the whole struct
@@ -57,6 +69,16 @@ struct Manga: Codable, Identifiable, Hashable {
         case thumbnailURL = "thumbnail_url"
         case endYear = "end_year"
         case altTitles = "alt_titles"
+    }
+}
+
+extension Manga {
+    /// A series known only by its page URL and name, for a title read before it
+    /// was saved; opening it fills the rest in from the source.
+    static func stub(url: String, title: String, cover: String?, author: String? = nil) -> Manga {
+        Manga(url: url, title: title, thumbnailURL: cover, author: author, artist: nil,
+              description: nil, genre: nil, tags: nil, status: "", demographic: nil,
+              year: nil, endYear: nil, altTitles: [])
     }
 }
 
@@ -98,14 +120,366 @@ struct SavedManga: Codable, Identifiable {
     let manga: Manga
 
     var id: String { "\(sourceID):\(manga.id)" }
+}
 
-    static func list(in data: Data) -> [Self] {
-        (try? JSONDecoder().decode([Self].self, from: data)) ?? []
+/// `library.json`, in the shape the core writes, so the desktop host and this
+/// app share one library instead of keeping two.
+private struct LibraryFile: Codable {
+    struct Entry: Codable {
+        var source: UInt64
+        var manga: Manga
+        var added_at: Int
+    }
+
+    var entries: [Entry]
+}
+
+/// Writes the reader's files off the main thread, one snapshot at a time, and
+/// drops a snapshot a newer one has already replaced. Encoding the whole
+/// history on the main actor was a hitch on every page turn.
+private actor LibraryWriter {
+    struct Snapshot {
+        let sequence: Int
+        let history: [ReadingProgress]
+        let library: LibraryFile
+        let historyFile: URL
+        let libraryFile: URL
+    }
+
+    private var written = 0
+    private let encoder = JSONEncoder()
+
+    func write(_ snapshot: Snapshot) {
+        guard snapshot.sequence > written else { return }
+        written = snapshot.sequence
+        guard let history = try? encoder.encode(snapshot.history),
+              let library = try? encoder.encode(snapshot.library) else { return }
+        try? history.write(to: snapshot.historyFile, options: .atomic)
+        try? library.write(to: snapshot.libraryFile, options: .atomic)
+    }
+}
+
+/// The reader's own data: where each series was left and which chapters are
+/// done, plus the saved-series list.
+///
+/// Kept in files beside the core's downloads rather than in `UserDefaults`:
+/// the history grows with every page turn, and decoding a blob that size on
+/// every view update was the app's most expensive per-page work. Views read
+/// the decoded arrays; a change is written once, a moment later.
+@MainActor
+final class LibraryStore: ObservableObject {
+    /// One store for the whole app, so two windows cannot hold different
+    /// copies of the same history and overwrite each other's writes.
+    static let shared = LibraryStore()
+
+    @Published private(set) var history: [ReadingProgress] = []
+    @Published private(set) var saved: [SavedManga] = []
+
+    private let historyFile: URL
+    private let savedFile: URL
+    /// Where bookmarks lived before the core's `library.json` was shared.
+    private let legacySavedFile: URL
+    private var saveTask: Task<Void, Never>?
+    private let writer = LibraryWriter()
+    private var sequence = 0
+
+    /// Keys the history and the library were kept under before they became
+    /// files, read once so an update keeps what was already there.
+    private static let legacyHistory = "readingHistory"
+    private static let legacySaved = "savedManga"
+
+    init() {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let directory = base.appendingPathComponent("Rustga", isDirectory: true)
+        historyFile = directory.appendingPathComponent("reading-history.json")
+        savedFile = directory.appendingPathComponent("library.json")
+        legacySavedFile = directory.appendingPathComponent("saved-manga.json")
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        var migrated = false
+        if let stored = Self.read([ReadingProgress].self, at: historyFile) {
+            history = stored
+            // The file is the record now; the old default is dead data.
+            UserDefaults.standard.removeObject(forKey: Self.legacyHistory)
+        } else if let legacy = UserDefaults.standard.data(forKey: Self.legacyHistory) {
+            if let decoded = try? JSONDecoder().decode([ReadingProgress].self, from: legacy) {
+                history = decoded
+                UserDefaults.standard.removeObject(forKey: Self.legacyHistory)
+                migrated = true
+            } else {
+                // Keep the unreadable original rather than dropping a history
+                // this version cannot decode.
+                try? legacy.write(
+                    to: directory.appendingPathComponent("reading-history.unreadable.json"),
+                    options: .atomic
+                )
+            }
+        }
+
+        if let stored = Self.read(LibraryFile.self, at: savedFile) {
+            saved = stored.entries.map { SavedManga(sourceID: $0.source, manga: $0.manga) }
+            UserDefaults.standard.removeObject(forKey: Self.legacySaved)
+        } else if let legacy = Self.read([SavedManga].self, at: legacySavedFile) {
+            saved = legacy
+            try? FileManager.default.removeItem(at: legacySavedFile)
+            UserDefaults.standard.removeObject(forKey: Self.legacySaved)
+            migrated = true
+        } else if let legacy = UserDefaults.standard.data(forKey: Self.legacySaved) {
+            if let decoded = try? JSONDecoder().decode([SavedManga].self, from: legacy) {
+                saved = decoded
+                UserDefaults.standard.removeObject(forKey: Self.legacySaved)
+                migrated = true
+            } else {
+                try? legacy.write(
+                    to: directory.appendingPathComponent("saved-manga.unreadable.json"),
+                    options: .atomic
+                )
+            }
+        }
+        if migrated { flush() }
+    }
+
+    /// The history entry for one series, if it has been opened.
+    func entry(sourceID: UInt64, manga: Manga) -> ReadingProgress? {
+        history.first { $0.matches(sourceID: sourceID, manga: manga) }
+    }
+
+    func isSaved(sourceID: UInt64, manga: Manga) -> Bool {
+        let id = SavedManga(sourceID: sourceID, manga: manga).id
+        return saved.contains { $0.id == id }
+    }
+
+    /// Adds or removes one series from the saved list.
+    func toggleBookmark(sourceID: UInt64, manga: Manga) {
+        let entry = SavedManga(sourceID: sourceID, manga: manga)
+        if let index = saved.firstIndex(where: { $0.id == entry.id }) {
+            saved.remove(at: index)
+            // A series that left the library takes its shelves with it.
+            CategoryStore.shared.prune(keeping: Set(saved.map(\.id)))
+        } else {
+            saved.insert(entry, at: 0)
+        }
+        scheduleSave()
+    }
+
+    /// Saves a series that is already in the library again, so a page opened
+    /// before its details arrived can store what it learned about the series.
+    func refreshSaved(sourceID: UInt64, manga: Manga) {
+        let entry = SavedManga(sourceID: sourceID, manga: manga)
+        guard let index = saved.firstIndex(where: { $0.id == entry.id }) else { return }
+        guard saved[index].manga != manga else { return }
+        saved[index] = entry
+        scheduleSave()
+    }
+
+    /// One page turn, or the end of a chapter. The series moves to the top of
+    /// Continue Reading; finishing a chapter also marks it read.
+    func record(sourceID: UInt64, manga: Manga, chapter: Chapter, pageIndex: Int,
+                downloaded: Bool, finished: Bool) {
+        let previous = entry(sourceID: sourceID, manga: manga)
+        var completed = previous?.completedChapters
+        if finished {
+            var keys = completed ?? []
+            keys.insert(chapter.readingKey)
+            completed = keys
+        }
+        let progress = ReadingProgress(
+            sourceID: sourceID,
+            manga: manga,
+            chapter: chapter,
+            pageIndex: pageIndex,
+            downloaded: downloaded,
+            completedChapters: completed
+        )
+        guard previous != progress else { return }
+        history.removeAll { $0.matches(sourceID: sourceID, manga: manga) }
+        history.insert(progress, at: 0)
+        scheduleSave()
+    }
+
+    /// Marks one chapter read or unread by hand from the series page. A series
+    /// with no history yet gets an entry at the end of the list, so marking an
+    /// old chapter does not push it into Continue Reading.
+    func setRead(_ chapter: Chapter, read: Bool, sourceID: UInt64, manga: Manga) {
+        let previous = entry(sourceID: sourceID, manga: manga)
+        var keys = previous?.completedChapters ?? []
+        if read {
+            keys.insert(chapter.readingKey)
+        } else {
+            keys.remove(chapter.readingKey)
+        }
+        let progress = ReadingProgress(
+            sourceID: sourceID,
+            manga: manga,
+            chapter: previous?.chapter ?? chapter,
+            pageIndex: previous?.pageIndex ?? 0,
+            downloaded: previous?.downloaded ?? false,
+            completedChapters: keys
+        )
+        if let index = history.firstIndex(where: { $0.matches(sourceID: sourceID, manga: manga) }) {
+            history[index] = progress
+        } else {
+            history.append(progress)
+        }
+        scheduleSave()
+    }
+
+    /// Marks a run of chapters read or unread in one change, for the series
+    /// page's "mark previous" and its selection mode.
+    func setRead(_ chapters: [Chapter], read: Bool, sourceID: UInt64, manga: Manga) {
+        guard !chapters.isEmpty else { return }
+        let previous = entry(sourceID: sourceID, manga: manga)
+        var keys = previous?.completedChapters ?? []
+        for chapter in chapters {
+            if read {
+                keys.insert(chapter.readingKey)
+            } else {
+                keys.remove(chapter.readingKey)
+            }
+        }
+        let progress = ReadingProgress(
+            sourceID: sourceID,
+            manga: manga,
+            chapter: previous?.chapter ?? chapters[0],
+            pageIndex: previous?.pageIndex ?? 0,
+            downloaded: previous?.downloaded ?? false,
+            completedChapters: keys
+        )
+        if let index = history.firstIndex(where: { $0.matches(sourceID: sourceID, manga: manga) }) {
+            history[index] = progress
+        } else {
+            history.append(progress)
+        }
+        scheduleSave()
+    }
+
+    /// Saves a series imported from a tracker at the chapter the tracker has
+    /// reached, marking everything up to it read. A new series joins the end
+    /// of the history rather than the top, because it was not read here.
+    func importProgress(sourceID: UInt64, manga: Manga, chapter: Chapter,
+                        completed: Set<String>) {
+        let previous = entry(sourceID: sourceID, manga: manga)
+        // Never move the reader backwards: a chapter past the tracker's count
+        // keeps its place, including the page it was left on.
+        var keepPosition = false
+        if let previous {
+            if let old = previous.chapter.number, let new = chapter.number {
+                keepPosition = old >= new
+            } else if previous.chapter.number != nil {
+                keepPosition = true
+            }
+        }
+        let progress = ReadingProgress(
+            sourceID: sourceID,
+            manga: manga,
+            chapter: keepPosition ? previous!.chapter : chapter,
+            pageIndex: keepPosition ? previous!.pageIndex : 0,
+            downloaded: previous?.downloaded ?? false,
+            completedChapters: (previous?.completedChapters ?? []).union(completed)
+        )
+        if let index = history.firstIndex(where: { $0.matches(sourceID: sourceID, manga: manga) }) {
+            history[index] = progress
+        } else {
+            history.append(progress)
+        }
+        scheduleSave()
+    }
+
+    /// Forgets where every series was left; saved series stay.
+    func clearHistory() {
+        history = []
+        flush()
+    }
+
+    /// One row per saved or read series, most recently read first. Tracking and
+    /// the MangaBaka sync both read the library through this, so they cannot
+    /// disagree about what it holds.
+    func rows() -> [SeriesRow] {
+        var seen: Set<String> = []
+        var rows: [SeriesRow] = []
+        for progress in history {
+            let id = "\(progress.sourceID):\(progress.manga.id)"
+            guard seen.insert(id).inserted else { continue }
+            rows.append(SeriesRow(
+                series: id,
+                sourceID: progress.sourceID,
+                manga: progress.manga,
+                completed: Self.lastCompleted(progress.completedChapters),
+                saved: isSaved(sourceID: progress.sourceID, manga: progress.manga)
+            ))
+        }
+        for entry in saved {
+            guard seen.insert(entry.id).inserted else { continue }
+            let progress = history.first {
+                $0.sourceID == entry.sourceID && $0.manga.id == entry.manga.id
+            }
+            rows.append(SeriesRow(
+                series: entry.id,
+                sourceID: entry.sourceID,
+                manga: entry.manga,
+                completed: Self.lastCompleted(progress?.completedChapters),
+                saved: true
+            ))
+        }
+        return rows
+    }
+
+    /// One series as the library knows it, in the form tracking needs.
+    struct SeriesRow {
+        let series: String
+        let sourceID: UInt64
+        let manga: Manga
+        let completed: Double?
+        let saved: Bool
+    }
+
+    /// The highest chapter number in a set of completed reading keys.
+    static func lastCompleted(_ keys: Set<String>?) -> Double? {
+        keys?.compactMap { key -> Double? in
+            guard key.hasPrefix("number:") else { return nil }
+            return Double(key.dropFirst("number:".count))
+        }
+        .filter { $0.isFinite && $0 > 0 && $0 <= 10_000 }
+        .max()
+    }
+
+    /// Writes both files now, off the main thread. The debounced save calls
+    /// this, and so does the app as it quits, so a quick quit loses no page.
+    func flush() {
+        saveTask?.cancel()
+        saveTask = nil
+        sequence += 1
+        let snapshot = LibraryWriter.Snapshot(
+            sequence: sequence,
+            history: history,
+            library: LibraryFile(entries: saved.map {
+                LibraryFile.Entry(source: $0.sourceID, manga: $0.manga, added_at: 0)
+            }),
+            historyFile: historyFile,
+            libraryFile: savedFile
+        )
+        Task { await writer.write(snapshot) }
+    }
+
+    /// A page turn is not worth a write of its own; the last one wins.
+    private func scheduleSave() {
+        saveTask?.cancel()
+        saveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled else { return }
+            self?.flush()
+        }
+    }
+
+    private static func read<T: Decodable>(_ type: T.Type, at url: URL) -> T? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
     }
 }
 
 /// Local reading position for one series, including the exact release.
-struct ReadingProgress: Codable, Equatable {
+struct ReadingProgress: Codable, Equatable, Identifiable {
     let sourceID: UInt64
     let manga: Manga
     let chapter: Chapter
@@ -113,6 +487,8 @@ struct ReadingProgress: Codable, Equatable {
     let downloaded: Bool
     // Optional so histories written by earlier versions still decode.
     var completedChapters: Set<String>? = nil
+
+    var id: String { "\(sourceID):\(manga.id)" }
 
     func matches(sourceID: UInt64, manga: Manga) -> Bool {
         self.sourceID == sourceID && self.manga.id == manga.id
@@ -126,6 +502,31 @@ struct ReadingProgress: Codable, Equatable {
 
     func page(in pages: [Page]) -> Page? {
         pages.first { $0.index == pageIndex } ?? pages.last(where: { $0.index < pageIndex }) ?? pages.first
+    }
+}
+
+/// The scanlator picked on a series page, kept per series so its chapters open
+/// from that group instead of asking again.
+enum SeriesReleasePreference {
+    private static let key = "seriesPreferredScanlators"
+
+    static func scanlator(for series: String) -> String? {
+        guard let stored = UserDefaults.standard.dictionary(forKey: key),
+              let name = stored[series] as? String else { return nil }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func set(_ scanlator: String?, for series: String) {
+        var stored = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        let trimmed = scanlator?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            guard stored.removeValue(forKey: series) != nil else { return }
+        } else {
+            guard stored[series] as? String != trimmed else { return }
+            stored[series] = trimmed
+        }
+        UserDefaults.standard.set(stored, forKey: key)
     }
 }
 
@@ -206,9 +607,10 @@ enum Core {
         }
     }
 
+    /// One popular page, including whether another page can be fetched.
     /// Blocks; call from a background task.
-    static func popular(sourceID: UInt64, page: Int64 = 1) throws -> [Manga] {
-        try decode(rustga_popular_json(sourceID, page))
+    static func popularPage(sourceID: UInt64, page: Int64 = 1) throws -> MangaPage {
+        try decode(rustga_popular_page_json(sourceID, page))
     }
 
     /// Named homepage shelves; empty for sources that publish a single feed.
@@ -225,7 +627,13 @@ enum Core {
 
     /// Blocks; call from a background task.
     static func search(sourceID: UInt64, query: String, page: Int64 = 1) throws -> [Manga] {
-        try query.withCString { try decode(rustga_search_json(sourceID, $0, page)) }
+        try searchPage(sourceID: sourceID, query: query, page: page).mangas
+    }
+
+    /// One search page, including whether another page can be fetched.
+    /// Blocks; call from a background task.
+    static func searchPage(sourceID: UInt64, query: String, page: Int64 = 1) throws -> MangaPage {
+        try query.withCString { try decode(rustga_search_page_json(sourceID, $0, page)) }
     }
 
     static func details(sourceID: UInt64, manga: Manga) throws -> Manga {

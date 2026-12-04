@@ -3461,6 +3461,9 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     install_crash_log();
+    // This binary is the one that answers `--verify-mangaball`, so the core may
+    // open the verification browser; a host that links the core may not.
+    rustga::http::set_verifier_process(true);
     let sources = rustga::extensions::builtin()
         .into_iter()
         .map(Arc::<dyn Source>::from)

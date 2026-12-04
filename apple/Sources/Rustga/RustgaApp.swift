@@ -27,5 +27,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate()
     }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // The store writes 600 ms after the last page turn; quitting sooner
+        // would drop that page.
+        LibraryStore.shared.flush()
+    }
 }
 #endif

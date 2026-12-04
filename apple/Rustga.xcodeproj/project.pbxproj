@@ -16,6 +16,14 @@
 		A00000000000000000000026 /* Tracking.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000016 /* Tracking.swift */; };
 		A00000000000000000000027 /* Stats.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000017 /* Stats.swift */; };
 		A00000000000000000000028 /* ChapterScroll.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000018 /* ChapterScroll.swift */; };
+		A00000000000000000000029 /* MangaBaka.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000019 /* MangaBaka.swift */; };
+		A0000000000000000000002A /* SourceLookupSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000001A /* SourceLookupSheet.swift */; };
+		A0000000000000000000002B /* MangaBakaSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000001B /* MangaBakaSync.swift */; };
+		A0000000000000000000002C /* SourceCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000001C /* SourceCache.swift */; };
+		A0000000000000000000002D /* AISettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000001D /* AISettings.swift */; };
+		A0000000000000000000002E /* Secrets.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000001E /* Secrets.swift */; };
+		A0000000000000000000002F /* LibraryCategories.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000001F /* LibraryCategories.swift */; };
+		A00000000000000000000050 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000051 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -29,6 +37,14 @@
 		A00000000000000000000016 /* Tracking.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tracking.swift; sourceTree = "<group>"; };
 		A00000000000000000000017 /* Stats.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Stats.swift; sourceTree = "<group>"; };
 		A00000000000000000000018 /* ChapterScroll.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChapterScroll.swift; sourceTree = "<group>"; };
+		A00000000000000000000019 /* MangaBaka.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MangaBaka.swift; sourceTree = "<group>"; };
+		A0000000000000000000001A /* SourceLookupSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceLookupSheet.swift; sourceTree = "<group>"; };
+		A0000000000000000000001B /* MangaBakaSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MangaBakaSync.swift; sourceTree = "<group>"; };
+		A0000000000000000000001C /* SourceCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceCache.swift; sourceTree = "<group>"; };
+		A0000000000000000000001D /* AISettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AISettings.swift; sourceTree = "<group>"; };
+		A0000000000000000000001E /* Secrets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Secrets.swift; sourceTree = "<group>"; };
+		A0000000000000000000001F /* LibraryCategories.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryCategories.swift; sourceTree = "<group>"; };
+		A00000000000000000000051 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -70,6 +86,14 @@
 				A00000000000000000000016 /* Tracking.swift */,
 				A00000000000000000000017 /* Stats.swift */,
 				A00000000000000000000018 /* ChapterScroll.swift */,
+				A00000000000000000000019 /* MangaBaka.swift */,
+				A0000000000000000000001A /* SourceLookupSheet.swift */,
+				A0000000000000000000001B /* MangaBakaSync.swift */,
+				A0000000000000000000001C /* SourceCache.swift */,
+				A0000000000000000000001D /* AISettings.swift */,
+				A0000000000000000000001E /* Secrets.swift */,
+				A0000000000000000000001F /* LibraryCategories.swift */,
+				A00000000000000000000051 /* Assets.xcassets */,
 			);
 			path = Sources/Rustga;
 			sourceTree = "<group>";
@@ -84,6 +108,7 @@
 				A00000000000000000000031 /* ShellScript */,
 				A00000000000000000000032 /* Sources */,
 				A00000000000000000000033 /* Frameworks */,
+				A00000000000000000000052 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -120,6 +145,17 @@
 		};
 /* End PBXProject section */
 
+/* Begin PBXResourcesBuildPhase section */
+		A00000000000000000000052 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A00000000000000000000050 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
 /* Begin PBXShellScriptBuildPhase section */
 		A00000000000000000000031 /* ShellScript */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -151,6 +187,13 @@
 				A00000000000000000000026 /* Tracking.swift in Sources */,
 				A00000000000000000000027 /* Stats.swift in Sources */,
 				A00000000000000000000028 /* ChapterScroll.swift in Sources */,
+				A00000000000000000000029 /* MangaBaka.swift in Sources */,
+				A0000000000000000000002A /* SourceLookupSheet.swift in Sources */,
+				A0000000000000000000002B /* MangaBakaSync.swift in Sources */,
+				A0000000000000000000002C /* SourceCache.swift in Sources */,
+				A0000000000000000000002D /* AISettings.swift in Sources */,
+				A0000000000000000000002E /* Secrets.swift in Sources */,
+				A0000000000000000000002F /* LibraryCategories.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -173,6 +216,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ARCHS = arm64;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
@@ -212,6 +256,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ARCHS = arm64;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;

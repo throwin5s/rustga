@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use rustga::models::{Chapter, Manga, Page};
+use rustga::models::{Chapter, Manga, MangaPage, Page};
 use rustga::{filters::FilterValues, Registry};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -97,10 +97,11 @@ fn sources() -> Vec<SourceRow> {
         .collect()
 }
 
-fn popular(source_id: u64, page: i64) -> Result<Vec<Manga>, String> {
+/// One popular page with the source's own "there is more" flag, which the
+/// host needs to know when to stop asking for the next one.
+fn popular_page(source_id: u64, page: i64) -> Result<MangaPage, String> {
     source_of(source_id)?
         .popular(page)
-        .map(|listing| listing.mangas)
         .map_err(|error| error.to_string())
 }
 
@@ -114,10 +115,9 @@ fn windows(source_id: u64) -> Result<Vec<String>, String> {
     Ok(source_of(source_id)?.windows())
 }
 
-fn search(source_id: u64, query: &str, page: i64) -> Result<Vec<Manga>, String> {
+fn search_page(source_id: u64, query: &str, page: i64) -> Result<MangaPage, String> {
     source_of(source_id)?
         .search(query, page, &FilterValues::new())
-        .map(|listing| listing.mangas)
         .map_err(|error| error.to_string())
 }
 
@@ -398,28 +398,28 @@ pub extern "C" fn rustga_sections_json(source_id: u64, window: u64) -> *mut c_ch
     into_c_string(reply_of(sections(source_id, window)))
 }
 
-/// Popular listing for a source, same envelope as [`rustga_search_json`].
+/// One popular page, with `data` as `{ "mangas", "has_next_page" }`.
 #[no_mangle]
-pub extern "C" fn rustga_popular_json(source_id: u64, page: i64) -> *mut c_char {
-    into_c_string(reply_of(popular(source_id, page)))
+pub extern "C" fn rustga_popular_page_json(source_id: u64, page: i64) -> *mut c_char {
+    into_c_string(reply_of(popular_page(source_id, page)))
 }
 
-/// JSON `{ ok, data | error }` where `data` is an array of manga.
+/// One search page, same reply shape as [`rustga_popular_page_json`].
 ///
 /// # Safety
 ///
 /// `query` must be a valid null-terminated C string. Caller frees the result.
 #[no_mangle]
-pub unsafe extern "C" fn rustga_search_json(
+pub unsafe extern "C" fn rustga_search_page_json(
     source_id: u64,
     query: *const c_char,
     page: i64,
 ) -> *mut c_char {
     if query.is_null() {
-        return into_c_string(envelope::<Vec<Manga>>(Err("missing query".to_owned())));
+        return into_c_string(envelope::<MangaPage>(Err("missing query".to_owned())));
     }
     let query = CStr::from_ptr(query).to_string_lossy().into_owned();
-    into_c_string(reply_of(search(source_id, &query, page)))
+    into_c_string(reply_of(search_page(source_id, &query, page)))
 }
 
 /// Full series details. `manga_json` is a `Manga` as returned by a listing.

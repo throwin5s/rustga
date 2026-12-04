@@ -8,6 +8,7 @@
 //! it again.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -108,6 +109,28 @@ pub fn set_solver(endpoint: Option<&str>, key: Option<&str>) -> Result<()> {
         None => None,
     };
     Ok(())
+}
+
+/// Whether this process answers `--verify-mangaball`, the flag that opens a
+/// browser for the one check no headless client can pass.
+///
+/// That flag belongs to this crate's own binary, which only the egui host
+/// implements. The SwiftUI host links the core as a library, so its executable
+/// has no such flag: running it again would start a second copy of the app and
+/// wait on it forever, holding the request that asked for the check. The
+/// browser is therefore opt-in from the binary that implements it; every other
+/// host answers checks in its own WebView.
+static VERIFIER: AtomicBool = AtomicBool::new(false);
+
+/// Lets the binary that handles `--verify-mangaball` open the verification
+/// browser for a site check. Off by default.
+pub fn set_verifier_process(enabled: bool) {
+    VERIFIER.store(enabled, Ordering::Relaxed);
+}
+
+#[cfg(target_os = "macos")]
+fn verifier_process() -> bool {
+    VERIFIER.load(Ordering::Relaxed)
 }
 
 /// One solved page from the configured service, if there is one and it works.
@@ -261,8 +284,11 @@ impl HttpSource {
             .ok()
             .and_then(|url| url.host_str().map(str::to_owned));
         let protected = host.as_deref() == Some("bulbasaur.poke-black-and-white.net");
-        let mut clearance =
-            protected.then(|| self.clearance.lock().unwrap_or_else(|e| e.into_inner()));
+        let clearance = protected.then(|| self.clearance.lock().unwrap_or_else(|e| e.into_inner()));
+        // Only the macOS verifier updates the cached pass; every other target
+        // only reads it, so the binding is made mutable there alone.
+        #[cfg(target_os = "macos")]
+        let mut clearance = clearance;
         // A solved check for this host rides on every request, the page images
         // included, unless the source sends a pass of its own.
         if let Some(pass) = host.as_deref().and_then(|host| self.solved_pass(host)) {
@@ -289,10 +315,11 @@ impl HttpSource {
                 }
                 response = self.client.get(url).headers(headers.clone()).send()?;
             }
-            // Then MangaBall's own browser, on the Mac only.
+            // Then MangaBall's own browser, on the Mac only, and only from the
+            // binary that answers the flag it runs.
             #[cfg(target_os = "macos")]
             if let Some(state) = clearance.as_deref_mut() {
-                if !state.0 {
+                if !state.0 && verifier_process() {
                     state.0 = true;
                     if let Ok(output) = std::env::current_exe().and_then(|exe| {
                         std::process::Command::new(exe)

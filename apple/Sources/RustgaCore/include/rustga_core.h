@@ -35,18 +35,17 @@ char *rustga_windows_json(uint64_t source_id);
 
 /// Named homepage shelves, if the source publishes any. `window` indexes
 /// rustga_windows_json and 0 is the default. Same reply shape as
-/// rustga_search_json, with data as [{ "title", "mangas" }].
+/// rustga_search_page_json, with data as [{ "title", "mangas" }].
 char *rustga_sections_json(uint64_t source_id, uint64_t window);
-
-/// JSON reply { "ok": true, "data": [...] } or { "ok": false, "error": "..." }.
-/// Blocks on the network. Returns a string owned by the caller.
-char *rustga_search_json(uint64_t source_id, const char *query, int64_t page);
 
 /// Extract recommendations from pasted text; settings JSON may be NULL.
 char *rustga_discover_json(const char *thread, const char *settings);
 
-/// Popular listing, same reply shape as rustga_search_json.
-char *rustga_popular_json(uint64_t source_id, int64_t page);
+/// One popular page, with data as { "mangas", "has_next_page" }.
+char *rustga_popular_page_json(uint64_t source_id, int64_t page);
+
+/// One search page, same reply shape as rustga_popular_page_json.
+char *rustga_search_page_json(uint64_t source_id, const char *query, int64_t page);
 
 /// Series details; manga_json is a Manga as returned by a listing.
 char *rustga_details_json(uint64_t source_id, const char *manga_json);

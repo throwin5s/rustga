@@ -3,17 +3,30 @@ import SwiftUI
 /// The core's saved library for the selected source: one row per series, with
 /// the chapters that are already on disk.
 struct DownloadsView: View {
-    let sourceID: UInt64
-    let sourceName: String
-    let onOpen: (Manga, Chapter, [Chapter]) -> Void
+    /// Every source, so the saved list can be read without leaving the tab:
+    /// the Browse screen's picker is not on this one.
+    let sources: [SourceRow]
+    /// The picker here keeps its own copy of the source, so looking through
+    /// downloads never moves the Browse tab's source or fetches a grid nobody
+    /// asked for.
+    let onOpen: (UInt64, Manga, Chapter, [Chapter]) -> Void
 
+    @State private var sourceID: UInt64
     @State private var items: [DownloadedManga] = []
     @State private var loading = true
     @State private var failure: String?
 
+    init(sources: [SourceRow], initialSource: UInt64,
+         onOpen: @escaping (UInt64, Manga, Chapter, [Chapter]) -> Void) {
+        self.sources = sources
+        self.onOpen = onOpen
+        _sourceID = State(initialValue: initialSource)
+    }
+
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 12) {
+                sourcePicker
                 if loading {
                     ProgressView()
                         .frame(maxWidth: .infinity, minHeight: 320)
@@ -38,6 +51,32 @@ struct DownloadsView: View {
         .contentMargins(.top, 78, for: .scrollContent)
         #endif
         .task(id: sourceID) { load() }
+    }
+
+    /// The source whose downloads are listed; changing it reloads the rows.
+    private var sourcePicker: some View {
+        HStack(spacing: 8) {
+            Text("Source")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Picker("Source", selection: $sourceID) {
+                ForEach(sources) { source in
+                    Text(source.browseOnly ? "\(source.name) · Web" : source.name).tag(source.id)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .frame(minWidth: 118, maxWidth: 200)
+            .disabled(sources.isEmpty)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 4)
+        .padding(.top, 2)
+    }
+
+    /// The picked source's name, for the summary line.
+    private var sourceName: String {
+        sources.first { $0.id == sourceID }?.name ?? ""
     }
 
     private var empty: some View {
@@ -84,7 +123,7 @@ struct DownloadsView: View {
             // is the most recent one; the chips below choose any saved chapter.
             Button {
                 if let recent = item.chapters.last {
-                    onOpen(item.manga, recent, readingOrder(item.chapters))
+                    onOpen(sourceID, item.manga, recent, readingOrder(item.chapters))
                 }
             } label: {
                 HStack(alignment: .top, spacing: 14) {
@@ -119,7 +158,7 @@ struct DownloadsView: View {
                     ForEach(item.chapters) { chapter in
                         let name = chapter.name.isEmpty ? "Chapter" : chapter.name
                         Button {
-                            onOpen(item.manga, chapter, readingOrder(item.chapters))
+                            onOpen(sourceID, item.manga, chapter, readingOrder(item.chapters))
                         } label: {
                             Text(name)
                                 .font(.caption)

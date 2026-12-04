@@ -601,7 +601,7 @@ struct StatsView: View {
                 .textCase(.uppercase)
                 .accessibilityAddTraits(.isHeader)
 
-            ForEach(rows.prefix(10)) { row in
+            ForEach(rows) { row in
                 Button { onOpen(row.id) } label: {
                     HStack(spacing: 12) {
                         swatch(color(of: row.id))

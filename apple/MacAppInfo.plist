@@ -10,6 +10,8 @@
     <string>rustga</string>
     <key>CFBundleExecutable</key>
     <string>Rustga</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.example.rustga</string>
     <key>CFBundleInfoDictionaryVersion</key>

@@ -588,6 +588,9 @@ struct ReaderView: View {
                     // A zoomed chapter reaches past the window's sides, so its
                     // scroll bar says there is artwork out there to reach.
                     .scrollIndicators(zoom > 1 ? .visible : .never)
+                    // A fitted chapter exactly fills the window, so a drag must
+                    // not push it sideways; a zoomed one still pans.
+                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                     .onScrollPhaseChange { _, phase in
                         let scrolling = phase == .interacting || phase == .decelerating
                         if userScrolling && !scrolling {

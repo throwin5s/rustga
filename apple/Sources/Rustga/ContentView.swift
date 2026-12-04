@@ -93,11 +93,13 @@ struct CachedCover: View {
 private enum HomeTab: String, CaseIterable, Identifiable {
     case browse = "Browse"
     case library = "Library"
+    case history = "History"
     case downloads = "Downloads"
     case discover = "Discover"
     case stats = "Stats"
     #if os(iOS)
     case settings = "Settings"
+    case more = "More"
     #endif
 
     var id: Self { self }
@@ -106,18 +108,22 @@ private enum HomeTab: String, CaseIterable, Identifiable {
         switch self {
         case .browse: return "square.grid.2x2"
         case .library: return "books.vertical"
+        case .history: return "clock.arrow.circlepath"
         case .downloads: return "arrow.down.circle"
         case .discover: return "binoculars"
         case .stats: return "chart.bar.xaxis"
         #if os(iOS)
         case .settings: return "gearshape"
+        case .more: return "ellipsis"
         #endif
         }
     }
 }
 
+#if !os(iOS)
 /// The tab switch with a Liquid Glass selection pill: it slides between tabs,
-/// follows a press-drag, and lifts the tab under the pointer.
+/// follows a press-drag, and lifts the tab under the pointer. The iPhone uses
+/// the native tab bar instead, so this is not compiled there.
 private struct TabBar: View {
     @Binding var selection: HomeTab
     let discoverIcon: String
@@ -198,9 +204,11 @@ private struct TabBar: View {
         frames.first { $0.value.contains(point) }?.key
     }
 }
+#endif
 
 struct ContentView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var sources: [SourceRow] = []
     @State private var selection: UInt64 = 0
     @State private var tab: HomeTab = .browse
@@ -219,10 +227,15 @@ struct ContentView: View {
     @State private var showTrackingAccounts = false
     @State private var showSeriesTracking = false
     @StateObject private var tracking = TrackingStore()
+    /// Reading positions and saved series, held decoded so a page turn does
+    /// not decode them again for every view that shows them.
+    @ObservedObject private var libraryStore = LibraryStore.shared
     @State private var browserLink: BrowserLink?
     @Namespace private var seriesZoom
     #if os(iOS)
     @State private var searchVisible = true
+    /// A tab open inside the app's own More tab, if any.
+    @State private var moreSelection: HomeTab?
     @Namespace private var readerZoom
     #endif
 
@@ -237,11 +250,11 @@ struct ContentView: View {
     @AppStorage("discoverPreferredSource") private var discoverPreferredSource = ""
     @AppStorage("showBrowseTab") private var showBrowseTab = true
     @AppStorage("showLibraryTab") private var showLibraryTab = true
+    @AppStorage("showHistoryTab") private var showHistoryTab = true
     @AppStorage("showDownloadsTab") private var showDownloadsTab = true
     @AppStorage("showDiscoverTab") private var showDiscoverTab = true
+    @AppStorage("showStatsTab") private var showStatsTab = true
     @AppStorage("hideDuplicateReleases") private var hideDuplicates = true
-    @AppStorage("readingHistory") private var readingHistory = Data()
-    @AppStorage("savedManga") private var savedManga = Data()
     @AppStorage("libraryUnreadOnly") private var libraryUnread = false
     @AppStorage("libraryRecentlyUpdated") private var libraryRecentlyUpdated = false
     @State private var libraryChapters: [String: [Chapter]] = [:]
@@ -252,7 +265,11 @@ struct ContentView: View {
     /// A FlareSolverr-compatible service the core reaches for a site check,
     /// when the user runs one; empty means the app's own WebView passes it.
     @AppStorage("solverEndpoint") private var solverEndpoint = ""
-    @AppStorage("solverKey") private var solverKey = ""
+    /// The solver's token lives in the Keychain, not in the defaults.
+    @State private var solverKey = ""
+    /// The Library's shelf, or nil for everything it holds.
+    @State private var shelf: String?
+    @State private var showCategories = false
     /// A site check running in a WebView the user does not see.
     @State private var siteCheck: SiteCheckProbe?
 
@@ -281,24 +298,118 @@ struct ContentView: View {
         }
     }
 
-    private var visibleTabs: [HomeTab] {
-        var tabs: [HomeTab] = []
-        if showBrowseTab { tabs.append(.browse) }
-        if showLibraryTab { tabs.append(.library) }
-        if showDownloadsTab { tabs.append(.downloads) }
-        if showDiscoverTab { tabs.append(.discover) }
-        tabs.append(.stats)
-        tabs.append(.settings)
-        return tabs
+    /// The tabs a reader can hide, in the order they sit in the bar, each with
+    /// its switch. The bar and the settings section are both built from this
+    /// list, so a tab cannot appear in one without the other.
+    private var tabSettings: [(tab: HomeTab, isOn: Binding<Bool>)] {
+        [
+            (.browse, $showBrowseTab),
+            (.library, $showLibraryTab),
+            (.history, $showHistoryTab),
+            (.downloads, $showDownloadsTab),
+            (.discover, $showDiscoverTab),
+            (.stats, $showStatsTab),
+        ]
+    }
+
+    /// The content tabs the reader has enabled, in bar order.
+    private var contentTabs: [HomeTab] {
+        tabSettings.filter { $0.isOn.wrappedValue }.map(\.tab)
+    }
+
+    /// The tabs the native bar shows. More than four content tabs plus
+    /// Settings would make iOS add its own More tab, whose selection the app
+    /// cannot see; a More of our own keeps every icon's selected state true.
+    private var shownTabs: [HomeTab] {
+        contentTabs.count > 4
+            ? Array(contentTabs.prefix(4)) + [.more]
+            : contentTabs + [.settings]
+    }
+
+    /// The tabs living behind More: the rest of the content tabs, and Settings
+    /// once the bar is full.
+    private var moreTabs: [HomeTab] {
+        shownTabs.contains(.more) ? Array(contentTabs.dropFirst(4)) + [.settings] : []
+    }
+
+    /// The screen for a tab, whether it sits in the bar or behind More.
+    @ViewBuilder
+    private func tabContent(_ item: HomeTab) -> some View {
+        switch item {
+        case .browse:
+            browse
+        case .library:
+            library
+        case .history:
+            historyView
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        case .downloads:
+            downloads
+        case .discover:
+            discoverView
+        case .stats:
+            StatsView(onOpen: openFromStats)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        case .settings:
+            settings
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        case .more:
+            // More only ever pushes real tabs; the list itself is the tab's
+            // own content, kept out of this switch to avoid a recursive view.
+            EmptyView()
+        }
+    }
+
+    /// The list behind More, with the chosen tab pushed inside this tab so the
+    /// bar keeps More selected while a hidden tab is open.
+    @ViewBuilder
+    private var moreContent: some View {
+        NavigationStack {
+            Group {
+                if let moreSelection {
+                    tabContent(moreSelection)
+                        .navigationTitle(moreSelection.rawValue)
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button {
+                                    self.moreSelection = nil
+                                } label: {
+                                    Label("More", systemImage: "chevron.left")
+                                }
+                            }
+                        }
+                } else {
+                    List {
+                        ForEach(moreTabs) { item in
+                            Button {
+                                moreSelection = item
+                            } label: {
+                                Label(item.rawValue, systemImage: item == .discover ? discoverIcon : item.icon)
+                                    .foregroundStyle(.primary)
+                            }
+                        }
+                    }
+                    .navigationTitle("More")
+                    .navigationBarTitleDisplayMode(.inline)
+                }
+            }
+        }
     }
     #endif
-    private var history: [ReadingProgress] {
-        (try? JSONDecoder().decode([ReadingProgress].self, from: readingHistory)) ?? []
-    }
+    private var history: [ReadingProgress] { libraryStore.history }
 
     /// Bumped on every load so a slow reply for an old source or query is
     /// dropped instead of overwriting the current results.
     @State private var request = 0
+    /// The last listing page in the grid, and whether the source has another.
+    @State private var loadedPage: Int64 = 1
+    @State private var canLoadMore = false
+    @State private var loadingMore = false
+    @State private var moreFailure: String?
+    /// Consecutive pages that only repeated titles already shown, so a listing
+    /// that shifts while it is read does not end the feed on one overlap.
+    @State private var duplicatePages = 0
 
     private let columns = [GridItem(.adaptive(minimum: 160), spacing: 6)]
 
@@ -374,12 +485,35 @@ struct ContentView: View {
                 siteCheckVersion += 1
             }
         }
+        // A source's remembered site pass has to be in place before its first
+        // request: asking first is what made every launch open on MangaDot's
+        // browser-check failure until a retry went through.
         .task {
             loadSources()
-            restoreSitePass()
+            solverKey = Secrets.value(for: "solverKey")
+            await restoreSitePass()
             applySolver()
+            load()
         }
-        .onChange(of: selection) { _, _ in load() }
+        // Signing in to a tracker is all tracking should need: the library is
+        // linked in the background, and again as it grows.
+        .task(id: trackingKey) { tracking.autoLink(entries: trackingEntries) }
+        // A page turn is written a moment later; leaving the app writes now.
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                libraryStore.flush()
+            } else if failure != nil, !busy, results.isEmpty, sections.isEmpty {
+                // Coming back to the app asks the source again, so a check
+                // passed in the browser meanwhile is picked up without a tap.
+                retry()
+            }
+        }
+        // The first source is loaded above, once the saved passes are in place;
+        // every later switch loads on its own.
+        .onChange(of: selection) { previous, _ in
+            guard previous != 0 else { return }
+            load()
+        }
         // The window is shared with the Discover tab's Comick shelves, so a
         // change there re-ranks this one too instead of leaving it stale.
         .onChange(of: windowIndex) { _, _ in
@@ -387,7 +521,10 @@ struct ContentView: View {
             load()
         }
         .onChange(of: solverEndpoint) { _, _ in applySolver() }
-        .onChange(of: solverKey) { _, _ in applySolver() }
+        .onChange(of: solverKey) { _, key in
+            Secrets.set(key, for: "solverKey")
+            applySolver()
+        }
         // A check just passed unlocks the grid that was refused for it.
         .onChange(of: siteCheckVersion) { _, _ in
             guard failure != nil else { return }
@@ -410,9 +547,14 @@ struct ContentView: View {
             settingsContent
                 .padding(24)
         }
-        .sheet(isPresented: $showTrackingAccounts) { TrackingAccountsView(tracking: tracking) }
+        .sheet(isPresented: $showTrackingAccounts) {
+            TrackingAccountsView(tracking: tracking, libraryStore: libraryStore, sources: sources)
+        }
+        .sheet(isPresented: $showCategories) {
+            CategoriesSettingsView()
+        }
         .confirmationDialog("Clear reading history?", isPresented: $showClearHistory, titleVisibility: .visible) {
-            Button("Clear History", role: .destructive) { readingHistory = Data() }
+            Button("Clear History", role: .destructive) { libraryStore.clearHistory() }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Continue Reading and last-read markers will be removed.")
@@ -449,11 +591,10 @@ struct ContentView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .textCase(.uppercase)
-                Toggle("Browse", isOn: $showBrowseTab)
-                Toggle("Library", isOn: $showLibraryTab)
-                Toggle("Downloads", isOn: $showDownloadsTab)
-                Toggle("Discover", isOn: $showDiscoverTab)
-                Text("Settings always stays in the tab bar.")
+                ForEach(tabSettings, id: \.tab) { item in
+                    Toggle(item.tab.rawValue, isOn: item.isOn)
+                }
+                Text("Settings stays in the tab bar when four or fewer content tabs are shown, and under More when the bar is full.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -479,14 +620,27 @@ struct ContentView: View {
             }
             .pickerStyle(.menu)
             VStack(alignment: .leading, spacing: 8) {
+                Text("Library")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .textCase(.uppercase)
+                Button("Categories…") { showCategories = true }
+                Text("Shelves for the Library. Reading, Caught Up, Completed and Not Started fill themselves from your progress.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            AISettingsSection()
+            VStack(alignment: .leading, spacing: 8) {
                 Text("Challenge solver")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .textCase(.uppercase)
                 TextField("http://host:8191", text: $solverEndpoint)
-                TextField("API key, if it needs one", text: $solverKey)
+                SecureField("API key, if it needs one", text: $solverKey)
                 Text(solverValid
-                     ? "A FlareSolverr-compatible service the core asks for a site check. Empty leaves every check to this app's own browser."
+                     ? "A FlareSolverr-compatible service the core asks for a site check. Empty leaves every check to this app's own browser. The key is kept in the Keychain."
                      : "Enter the service's address, http://host:8191, or clear the field.")
                     .font(.caption)
                     .foregroundStyle(solverValid ? Color.secondary : Color.red)
@@ -500,9 +654,13 @@ struct ContentView: View {
             Button("Clear cover and page cache") {
                 CoverCache.shared.clear()
                 PageImages.shared.clear()
-                Task { await PageCache.shared.clear() }
+                CoverPalette.shared.clear()
+                Task {
+                    await PageCache.shared.clear()
+                    await SourceCache.shared.clear()
+                }
             }
-            Text("Downloaded chapters are not affected.")
+            Text("Series details, chapter lists and listings are cleared too. Downloaded chapters are not affected.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -510,49 +668,36 @@ struct ContentView: View {
     private var home: some View {
         #if os(iOS)
         TabView(selection: $tab) {
-            if showBrowseTab {
-                Tab(value: .browse) {
-                    browse
+            ForEach(shownTabs) { item in
+                Tab(value: item) {
+                    if item == .more {
+                        moreContent
+                    } else {
+                        tabContent(item)
+                    }
                 } label: {
-                    tabLabel("Browse", icon: HomeTab.browse.icon, item: .browse)
+                    tabLabel(item.rawValue, icon: item == .discover ? discoverIcon : item.icon, item: item)
                 }
-            }
-            if showLibraryTab {
-                Tab(value: .library) {
-                    library
-                } label: {
-                    tabLabel("Library", icon: HomeTab.library.icon, item: .library)
-                }
-            }
-            if showDownloadsTab {
-                Tab(value: .downloads) {
-                    downloads
-                } label: {
-                    tabLabel("Downloads", icon: HomeTab.downloads.icon, item: .downloads)
-                }
-            }
-            if showDiscoverTab {
-                Tab(value: .discover) {
-                    discoverView
-                } label: {
-                    tabLabel("Discover", icon: discoverIcon, item: .discover)
-                }
-            }
-            Tab(value: .stats) {
-                StatsView(onOpen: openFromStats)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            } label: {
-                tabLabel("Stats", icon: HomeTab.stats.icon, item: .stats)
-            }
-            Tab(value: .settings) {
-                settings
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            } label: {
-                tabLabel("Settings", icon: HomeTab.settings.icon, item: .settings)
             }
         }
-        .onChange(of: visibleTabs, initial: true) { _, tabs in
-            if !tabs.contains(tab) { tab = tabs.first ?? .browse }
+        .onChange(of: shownTabs, initial: true) { _, tabs in
+            if !tabs.contains(tab) {
+                // Settings moving into More stays open there, and a hidden tab
+                // becoming visible moves out of More with it.
+                if let moreSelection, tabs.contains(moreSelection) {
+                    tab = moreSelection
+                    self.moreSelection = nil
+                } else if tab == .settings, tabs.contains(.more) {
+                    self.moreSelection = .settings
+                    tab = .more
+                } else {
+                    tab = tabs.first ?? .browse
+                    moreSelection = nil
+                }
+            }
+            if let moreSelection, !moreTabs.contains(moreSelection) {
+                self.moreSelection = nil
+            }
         }
         #else
         ZStack(alignment: .top) {
@@ -569,6 +714,8 @@ struct ContentView: View {
                 } else if tab == .stats {
                     StatsView(onOpen: openFromStats)
                         .padding(.top, 70)
+                } else if tab == .history {
+                    historyView
                 } else {
                     downloads
                 }
@@ -582,6 +729,15 @@ struct ContentView: View {
                 Spacer(minLength: 12)
                 if tab == .browse {
                     searchBar
+                } else {
+                    // Settings opens from the search bar, which only Browse
+                    // shows, so every other tab needs a way in of its own.
+                    Button { showSettings = true } label: {
+                        Image(systemName: "gearshape")
+                    }
+                    .buttonStyle(.glass)
+                    .help("Settings")
+                    .accessibilityLabel("Settings")
                 }
             }
             .padding(.horizontal, 20)
@@ -609,9 +765,40 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 14)
                 }
+                // A search replaces the feed; this is the way back to it.
+                if let activeQuery {
+                    HStack(spacing: 10) {
+                        Text("Results for “\(activeQuery)”")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        Button("Browse") {
+                            query = ""
+                            load()
+                        }
+                        .buttonStyle(.glass)
+                        .help("Back to the popular titles")
+                    }
+                    .padding(.horizontal, 14)
+                }
                 if activeQuery == nil, let recent = history.first,
                    sources.contains(where: { $0.id == recent.sourceID }) {
                     continueReading(recent)
+                }
+                // Cached rows stay on screen when a refresh fails, so the
+                // failure has to be said out loud rather than swallowed.
+                if let failure, !results.isEmpty || !sections.isEmpty {
+                    HStack(spacing: 10) {
+                        Text(failure)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                        Spacer(minLength: 8)
+                        Button("Try Again", action: retry)
+                            .font(.caption)
+                    }
+                    .padding(.horizontal, 14)
                 }
                 if busy && results.isEmpty && sections.isEmpty {
                     skeleton
@@ -662,28 +849,73 @@ struct ContentView: View {
         #else
         .contentMargins(.top, 80, for: .scrollContent)
         #endif
+        // Reaching the last rows is the primary trigger, but a near-bottom
+        // check also covers a grid whose last card has already appeared.
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            let offset = geometry.contentOffset.y + geometry.contentInsets.top
+            let bottom = geometry.contentSize.height + geometry.contentInsets.bottom
+            return bottom - geometry.containerSize.height - offset < 700
+        } action: { _, nearBottom in
+            if nearBottom { loadMore() }
+        }
     }
 
     private var grid: some View {
-        LazyVGrid(columns: columns, spacing: 10) {
-            ForEach(results) { manga in
-                Button {
-                    open(manga)
-                } label: {
-                    #if os(macOS)
-                    CoverCard(manga: manga, hero: seriesZoom)
-                        .equatable()
-                    #else
-                    CoverCard(manga: manga)
-                        .equatable()
-                        .matchedTransitionSource(id: manga.id, in: seriesZoom)
-                    #endif
+        VStack(spacing: 12) {
+            LazyVGrid(columns: columns, spacing: 10) {
+                ForEach(results) { manga in
+                    Button {
+                        open(manga)
+                    } label: {
+                        #if os(macOS)
+                        CoverCard(manga: manga, hero: seriesZoom)
+                            .equatable()
+                        #else
+                        CoverCard(manga: manga)
+                            .equatable()
+                            .matchedTransitionSource(id: manga.id, in: seriesZoom)
+                        #endif
+                    }
+                    .buttonStyle(CardButtonStyle())
+                    // Reaching the end of the grid fetches the next page, so
+                    // the feed keeps going while the reader scrolls.
+                    .onAppear {
+                        if manga.id == results.last?.id { loadMore() }
+                    }
                 }
-                .buttonStyle(CardButtonStyle())
+            }
+            if canLoadMore {
+                moreFooter
             }
         }
         .padding(.horizontal, 14)
         .padding(.bottom, 22)
+    }
+
+    /// The end of the grid: the next page loading, its failure, or a manual
+    /// fallback when the automatic trigger could not run.
+    @ViewBuilder
+    private var moreFooter: some View {
+        if let moreFailure {
+            VStack(spacing: 8) {
+                Text(moreFailure)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                Button("Try Again") { loadMore() }
+                    .buttonStyle(.glass)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+        } else if loadingMore {
+            ProgressView()
+                .padding(.vertical, 10)
+                .accessibilityLabel("Loading more series")
+        } else if canLoadMore {
+            Button("Load more") { loadMore() }
+                .buttonStyle(.glass)
+                .padding(.vertical, 8)
+        }
     }
 
     /// Homepage shelves for a browse-only source such as Comick, whose feeds
@@ -749,6 +981,10 @@ struct ContentView: View {
             rememberSitePass(sourceID: sourceID, cookie: pass, userAgent: userAgent)
             siteCheck = nil
             siteCheckVersion += 1
+        } onExpire: { id in
+            // The probe gave up, so drop it and its hidden WebView; otherwise
+            // no later check in this session could start.
+            if siteCheck?.id == id { siteCheck = nil }
         }
     }
 
@@ -786,13 +1022,31 @@ struct ContentView: View {
     }
 
     /// Opens a series the stats screen names, by its `SavedManga` id. A title
-    /// read without being saved has no series page to open.
+    /// read without being saved is not in the library, but its history entry
+    /// holds the whole series, and its key alone is enough to open the page.
     private func openFromStats(_ key: String) {
-        guard let entry = SavedManga.list(in: savedManga).first(where: { $0.id == key }) else {
+        if let entry = libraryStore.saved.first(where: { $0.id == key }) {
+            seriesSourceID = entry.sourceID
+            series = entry.manga
             return
         }
-        seriesSourceID = entry.sourceID
-        series = entry.manga
+        if let read = libraryStore.history.first(where: { "\($0.sourceID):\($0.manga.id)" == key }) {
+            seriesSourceID = read.sourceID
+            series = read.manga
+            return
+        }
+        // Nothing local left: the key is "sourceID:url", and the stats store
+        // still knows the name and cover to open the page with.
+        guard let split = key.firstIndex(of: ":"),
+              let sourceID = UInt64(key[key.startIndex..<split]) else { return }
+        let url = String(key[key.index(after: split)...])
+        guard !url.isEmpty else { return }
+        seriesSourceID = sourceID
+        series = Manga.stub(
+            url: url,
+            title: ReadingStats.shared.titles[key] ?? "Series",
+            cover: ReadingStats.shared.cover(of: key)
+        )
     }
 
     private func seriesPage(_ manga: Manga) -> some View {
@@ -802,16 +1056,20 @@ struct ContentView: View {
         #else
         let hero: Namespace.ID? = nil
         #endif
-        let progress = history.first { $0.matches(sourceID: sourceID, manga: manga) }
+        let progress = libraryStore.entry(sourceID: sourceID, manga: manga)
         let key = SavedManga(sourceID: sourceID, manga: manga).id
         return SeriesView(
             manga: manga,
             sourceID: sourceID,
+            library: libraryStore,
             sourceName: sources.first { $0.id == sourceID }?.name,
             hero: hero,
             progress: progress,
             onReadState: { chapter, read in
-                setRead(chapter, read: read, sourceID: sourceID, manga: manga)
+                libraryStore.setRead(chapter, read: read, sourceID: sourceID, manga: manga)
+            },
+            onReadStateMany: { chapters, read in
+                libraryStore.setRead(chapters, read: read, sourceID: sourceID, manga: manga)
             },
             siteCheckVersion: siteCheckVersion,
             onSiteCheck: { openSiteCheck(sourceID: sourceID) },
@@ -825,18 +1083,27 @@ struct ContentView: View {
             series = nil
         }
         .sheet(isPresented: $showSeriesTracking) {
-            let completed = progress?.completedChapters?.compactMap { key -> Double? in
-                guard key.hasPrefix("number:") else { return nil }
-                return Double(key.dropFirst("number:".count))
-            }.filter { $0.isFinite && $0 > 0 && $0 <= 10_000 }.max()
-            SeriesTrackingView(tracking: tracking, series: key, title: manga.title, completed: completed)
+            SeriesTrackingView(tracking: tracking, series: key, title: manga.title,
+                               completed: LibraryStore.lastCompleted(progress?.completedChapters))
         }
     }
 
     private var library: some View {
-        let entries = SavedManga.list(in: savedManga)
+        let entries = libraryStore.saved
         let historyByID = Dictionary(history.map { ("\($0.sourceID):\($0.manga.id)", $0) }, uniquingKeysWith: { first, _ in first })
-        let visible = entries.filter { entry in
+        let categories = CategoryStore.shared
+        let shelves = smartShelves(entries: entries, historyByID: historyByID)
+        let onShelf = entries.filter { entry in
+            guard let shelf else { return true }
+            if shelf.isUncategorizedShelf {
+                return categories.categories(of: entry.id).isEmpty
+            }
+            if let smart = SmartShelf(rawValue: shelf) {
+                return shelves[entry.id] == smart
+            }
+            return categories.categories(of: entry.id).contains(shelf)
+        }
+        let visible = onShelf.filter { entry in
             guard libraryUnread, let chapters = libraryChapters[entry.id], !chapters.isEmpty else { return true }
             let completed = historyByID[entry.id]?.completedChapters ?? []
             return chapters.contains { !completed.contains($0.readingKey) }
@@ -849,8 +1116,9 @@ struct ContentView: View {
                                        description: Text("Use the bookmark on a series page to save it here."))
             } else {
                 ScrollView {
-                    HStack {
-                        Spacer()
+                    HStack(spacing: 10) {
+                        ShelfMenu(selection: $shelf) { showCategories = true }
+                        Spacer(minLength: 8)
                         libraryFilter
                     }
                     .padding(.horizontal, 20)
@@ -861,7 +1129,7 @@ struct ContentView: View {
                             .padding(.horizontal, 20)
                     }
                     if ordered.isEmpty {
-                        ContentUnavailableView("No Unread Manga", systemImage: "checkmark.circle")
+                        ContentUnavailableView(emptyShelfTitle, systemImage: emptyShelfIcon)
                     }
                     LazyVGrid(columns: columns, spacing: 10) {
                         ForEach(ordered) { entry in
@@ -887,7 +1155,7 @@ struct ContentView: View {
         .task(id: entries.map(\.id) + [series?.id ?? ""]) {
             var lists: [String: [Chapter]] = [:]
             for entry in entries {
-                lists[entry.id] = await ChapterListCache.shared.chapters(for: entry.id)
+                lists[entry.id] = await SourceCache.shared.value([Chapter].self, for: "chapters:\(entry.id)")
             }
             if !Task.isCancelled { libraryChapters = lists }
         }
@@ -896,9 +1164,35 @@ struct ContentView: View {
         #endif
     }
 
+    /// The smart shelf each saved series falls on. A series whose chapter list
+    /// has not been loaded is on none of them, rather than on the wrong one.
+    private func smartShelves(entries: [SavedManga], historyByID: [String: ReadingProgress]) -> [String: SmartShelf] {
+        var result: [String: SmartShelf] = [:]
+        for entry in entries {
+            guard let chapters = libraryChapters[entry.id], !chapters.isEmpty else { continue }
+            let list = hideDuplicates ? SeriesView.preferredReleases(chapters) : chapters
+            let completed = historyByID[entry.id]?.completedChapters ?? []
+            let read = list.filter { completed.contains($0.readingKey) }.count
+            if let smart = SmartShelf.shelf(status: entry.manga.status, read: read, total: list.count) {
+                result[entry.id] = smart
+            }
+        }
+        return result
+    }
+
+    private var emptyShelfTitle: String {
+        guard let shelf else { return libraryUnread ? "No Unread Manga" : "Nothing Here" }
+        if shelf.isUncategorizedShelf { return "Every series is in a category" }
+        return "Nothing on \(shelf)"
+    }
+
+    private var emptyShelfIcon: String {
+        if let shelf, let smart = SmartShelf(rawValue: shelf) { return smart.icon }
+        return libraryUnread ? "checkmark.circle" : "books.vertical"
+    }
+
     private var downloads: some View {
-        let sourceID = selection
-        return DownloadsView(sourceID: sourceID, sourceName: sourceName) { manga, chapter, chapters in
+        DownloadsView(sources: sources, initialSource: selection) { sourceID, manga, chapter, chapters in
             let progress = history.first { $0.matches(sourceID: sourceID, manga: manga) && $0.chapter.id == chapter.id }
             homeReader = ReadSession(sourceID: sourceID, manga: manga, chapter: chapter, chapters: chapters,
                                      resume: progress, downloaded: true)
@@ -912,21 +1206,8 @@ struct ContentView: View {
                           mangaCover: session.manga.thumbnailURL,
                           chapters: session.chapters,
                           resume: session.resume) { chapter, pageIndex, finished in
-            var updated = history
-            let previous = updated.first { $0.matches(sourceID: session.sourceID, manga: session.manga) }
-            var completed = previous?.completedChapters
-            if finished {
-                var keys = completed ?? []
-                keys.insert(chapter.readingKey)
-                completed = keys
-            }
-            let progress = ReadingProgress(sourceID: session.sourceID, manga: session.manga,
-                                           chapter: chapter, pageIndex: pageIndex, downloaded: session.downloaded,
-                                           completedChapters: completed)
-            guard updated.first != progress else { return }
-            updated.removeAll { $0.matches(sourceID: session.sourceID, manga: session.manga) }
-            updated.insert(progress, at: 0)
-            if let encoded = try? JSONEncoder().encode(updated) { readingHistory = encoded }
+            libraryStore.record(sourceID: session.sourceID, manga: session.manga, chapter: chapter,
+                                pageIndex: pageIndex, downloaded: session.downloaded, finished: finished)
             if finished, let number = chapter.number {
                 tracking.sync(series: SavedManga(sourceID: session.sourceID, manga: session.manga).id,
                               chapter: Double(String(number)) ?? 0)
@@ -934,44 +1215,9 @@ struct ContentView: View {
         } onBack: { onBack() }
     }
 
-    /// Marks one chapter read or unread by hand from the series page. A series
-    /// with no history yet gets an entry at the end of the list, so marking an
-    /// old chapter does not push it into Continue Reading.
-    private func setRead(_ chapter: Chapter, read: Bool, sourceID: UInt64, manga: Manga) {
-        var updated = history
-        let previous = updated.first { $0.matches(sourceID: sourceID, manga: manga) }
-        var keys = previous?.completedChapters ?? []
-        if read {
-            keys.insert(chapter.readingKey)
-        } else {
-            keys.remove(chapter.readingKey)
-        }
-        let progress = ReadingProgress(
-            sourceID: sourceID,
-            manga: manga,
-            chapter: previous?.chapter ?? chapter,
-            pageIndex: previous?.pageIndex ?? 0,
-            downloaded: previous?.downloaded ?? false,
-            completedChapters: keys
-        )
-        if let index = updated.firstIndex(where: { $0.matches(sourceID: sourceID, manga: manga) }) {
-            updated[index] = progress
-        } else {
-            updated.append(progress)
-        }
-        if let encoded = try? JSONEncoder().encode(updated) { readingHistory = encoded }
-    }
-
     private func continueReading(_ recent: ReadingProgress) -> some View {
         Button {
-            resuming = true
-            Task {
-                let chapters = await resumeChapters(for: recent)
-                defer { resuming = false }
-                guard tab == .browse, series == nil, homeReader == nil else { return }
-                homeReader = ReadSession(sourceID: recent.sourceID, manga: recent.manga, chapter: recent.chapter,
-                                         chapters: chapters, resume: recent, downloaded: recent.downloaded)
-            }
+            resume(recent)
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: "book")
@@ -994,6 +1240,97 @@ struct ContentView: View {
         .padding(.horizontal, 14)
     }
 
+    /// Reopens a series where it was left, from Continue Reading or History.
+    private func resume(_ recent: ReadingProgress) {
+        guard !resuming else { return }
+        resuming = true
+        Task {
+            let chapters = await resumeChapters(for: recent)
+            defer { resuming = false }
+            guard series == nil, homeReader == nil else { return }
+            homeReader = ReadSession(sourceID: recent.sourceID, manga: recent.manga, chapter: recent.chapter,
+                                     chapters: chapters, resume: recent, downloaded: recent.downloaded)
+        }
+    }
+
+    /// Every series with a reading position, most recent first, so the last
+    /// thing read is one tap away without going through the library.
+    private var historyView: some View {
+        Group {
+            if history.isEmpty {
+                ContentUnavailableView("No Reading History", systemImage: HomeTab.history.icon,
+                                       description: Text("Series you read appear here, most recent first."))
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(history) { entry in
+                            Button { resume(entry) } label: {
+                                historyRow(entry)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(resuming)
+                            Divider().padding(.leading, 76)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                .scrollIndicators(.never)
+            }
+        }
+        #if os(macOS)
+        .padding(.top, 70)
+        #endif
+    }
+
+    private func historyRow(_ entry: ReadingProgress) -> some View {
+        HStack(spacing: 12) {
+            CachedCover(url: entry.manga.thumbnailURL.flatMap { URL(string: $0) })
+                .frame(width: 48, height: 68)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(entry.manga.title)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                Text("\(entry.chapter.name.isEmpty ? "Chapter" : entry.chapter.name) · Page \(entry.pageIndex + 1)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Text(entry.downloaded ? "Downloaded" : name(of: entry.sourceID))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Image(systemName: "chevron.right")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Continues reading")
+    }
+
+    private func name(of sourceID: UInt64) -> String {
+        sources.first { $0.id == sourceID }?.name ?? "Unknown source"
+    }
+
+    /// The reader's series as a tracker needs them, in the one form the library
+    /// knows them: history and saved series merged, most recently read first.
+    private var trackingEntries: [TrackedSeries] {
+        libraryStore.rows().map {
+            TrackedSeries(series: $0.series, title: $0.manga.title,
+                          altTitles: $0.manga.altTitles, completed: $0.completed)
+        }
+    }
+
+    /// Relinks when a service is signed in, or when the library grows. Sorted
+    /// so reading an existing series again does not start a linking pass.
+    private var trackingKey: String {
+        (tracking.connectedNames + trackingEntries.map(\.series)).sorted().joined(separator: "|")
+    }
+
     private func resumeChapters(for recent: ReadingProgress) async -> [Chapter] {
         let chapters: [Chapter]
         if recent.downloaded {
@@ -1004,7 +1341,7 @@ struct ContentView: View {
         } else {
             let key = "\(recent.sourceID):\(recent.manga.id)"
             let loaded: [Chapter]
-            if let cached = await ChapterListCache.shared.chapters(for: key), !cached.isEmpty {
+            if let cached = await SourceCache.shared.value([Chapter].self, for: "chapters:\(key)"), !cached.isEmpty {
                 loaded = cached
             } else {
                 loaded = await Task.detached(priority: .userInitiated) {
@@ -1015,7 +1352,7 @@ struct ContentView: View {
                 let others = loaded.filter { chapter in
                     chapter.id != recent.chapter.id && (recent.chapter.number == nil || chapter.number != recent.chapter.number)
                 }
-                chapters = SeriesView.preferredReleases(others)
+                chapters = SeriesView.preferredReleases(others, preferring: SeriesReleasePreference.scanlator(for: key))
             } else {
                 chapters = loaded
             }
@@ -1068,6 +1405,18 @@ struct ContentView: View {
                         .padding(.top, 6)
                 }
                 Button("Try Again", action: retry)
+                    .buttonStyle(.glass)
+                    .padding(.top, 6)
+            } else if let moreFailure {
+                Text(moreFailure)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                Button("Try Again") { loadMore() }
+                    .buttonStyle(.glass)
+                    .padding(.top, 6)
+            } else if canLoadMore {
+                Button("Load more") { loadMore() }
                     .buttonStyle(.glass)
                     .padding(.top, 6)
             }
@@ -1159,7 +1508,7 @@ struct ContentView: View {
             #else
             Button("Search") { load(query: query) }
                 .buttonStyle(.glass)
-                .disabled(busy || selection == 0)
+                .disabled(busy || selection == 0 || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             #endif
         }
         .padding(.horizontal, 14)
@@ -1178,27 +1527,27 @@ struct ContentView: View {
     /// A passed check lives in WebKit's cookie store, so a launch can reuse it
     /// with the user agent that earned it instead of asking for another. A check
     /// passed before this was remembered under one key, keep it for Comix.
-    private func restoreSitePass() {
+    ///
+    /// The first load waits for this: a source asked while its pass is still
+    /// being read refuses the request, and the failure the reader then has to
+    /// dismiss is the one that showed on every launch.
+    private func restoreSitePass() async {
         if let legacy = UserDefaults.standard.string(forKey: "comixWebViewUA"),
            let comix = sources.first(where: { $0.name == "Comix" }) {
             UserDefaults.standard.set(legacy, forKey: agentKey(comix.id))
             UserDefaults.standard.removeObject(forKey: "comixWebViewUA")
         }
-        let store = WKWebsiteDataStore.default().httpCookieStore
+        let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+        guard !cookies.isEmpty else { return }
         for source in sources {
             guard let agent = UserDefaults.standard.string(forKey: agentKey(source.id)),
                   let host = URL(string: source.baseUrl)?.host else { continue }
-            let sourceID = source.id
-            store.getAllCookies { cookies in
-                let pass = cookies
-                    .filter { $0.domain.hasSuffix(host) }
-                    .map { "\($0.name)=\($0.value)" }
-                    .joined(separator: "; ")
-                guard !pass.isEmpty else { return }
-                Task { @MainActor in
-                    Core.setSitePass(sourceID: sourceID, cookie: pass, userAgent: agent)
-                }
-            }
+            let pass = cookies
+                .filter { $0.domain.hasSuffix(host) }
+                .map { "\($0.name)=\($0.value)" }
+                .joined(separator: "; ")
+            guard !pass.isEmpty else { continue }
+            Core.setSitePass(sourceID: source.id, cookie: pass, userAgent: agent)
         }
     }
 
@@ -1214,9 +1563,14 @@ struct ContentView: View {
         Core.setSitePass(sourceID: sourceID, cookie: cookie, userAgent: userAgent)
     }
 
-    /// The solver is a host setting, so the core keeps it for every source.
+    /// The solver is a host setting, so the core keeps it for every source. An
+    /// address that is not http(s) clears it, so the field can never say one
+    /// thing while the core keeps solving with another.
     private func applySolver() {
-        guard solverValid else { return }
+        guard solverValid else {
+            Core.setSolver(endpoint: "", key: "")
+            return
+        }
         let endpoint = solverEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         let key = solverKey.trimmingCharacters(in: .whitespacesAndNewlines)
         Core.setSolver(endpoint: endpoint, key: key)
@@ -1259,12 +1613,24 @@ struct ContentView: View {
         activeQuery = term
         busy = true
         failure = nil
-        if term == nil {
-            results = []
-            sections = []
-        }
+        moreFailure = nil
+        loadingMore = false
+        canLoadMore = false
+        loadedPage = 1
+        duplicatePages = 0
+        // A request replaces what the grid holds: a failed search then reads as
+        // a failure instead of showing the feed's rows under its own heading.
+        results = []
+        sections = []
 
         Task {
+            // The last answer this source gave draws at once, so a launch opens
+            // on the grid while the same request is made again behind it.
+            if term == nil {
+                await showCachedListing(sourceID: sourceID, shelves: showingSections, token: token)
+            }
+            guard token == request else { return }
+
             do {
                 if showingSections {
                     let labels = try await Task.detached(priority: .userInitiated) {
@@ -1272,6 +1638,7 @@ struct ContentView: View {
                     }.value
                     guard token == request else { return }
                     windows = labels
+                    await SourceCache.shared.store(labels, for: "windows:\(sourceID)")
                     // A shorter list than the last source's falls back to the
                     // first window rather than asking for one that is not there.
                     // A source without windows leaves the choice alone.
@@ -1284,15 +1651,15 @@ struct ContentView: View {
                     }.value
                     guard token == request else { return }
                     sections = loaded
+                    await SourceCache.shared.store(loaded, for: "sections:\(sourceID):\(index)")
                 } else {
-                    let found = try await Task.detached(priority: .userInitiated) {
-                        if let term {
-                            return try Core.search(sourceID: sourceID, query: term)
-                        }
-                        return try Core.popular(sourceID: sourceID)
-                    }.value
+                    let listing = try await listingPage(sourceID: sourceID, term: term, page: 1)
                     guard token == request else { return }
-                    results = found
+                    results = listing.mangas
+                    canLoadMore = listing.hasNextPage
+                    if term == nil {
+                        await SourceCache.shared.store(listing, for: "popular:\(sourceID)")
+                    }
                 }
             } catch {
                 guard token == request else { return }
@@ -1305,11 +1672,156 @@ struct ContentView: View {
         }
     }
 
+    /// The grid or the shelves this source answered with last time. It is only
+    /// a placeholder: the request above still runs and replaces it.
+    private func showCachedListing(sourceID: UInt64, shelves: Bool, token: Int) async {
+        guard token == request else { return }
+        if shelves {
+            if windows.isEmpty,
+               let stored = await SourceCache.shared.value([String].self, for: "windows:\(sourceID)") {
+                guard token == request else { return }
+                windows = stored
+            }
+            let index = windows.isEmpty ? 0 : max(0, min(windowIndex, windows.count - 1))
+            guard let stored = await SourceCache.shared.value([MangaSection].self, for: "sections:\(sourceID):\(index)"),
+                  token == request, sections.isEmpty else { return }
+            sections = stored
+        } else {
+            guard let stored = await SourceCache.shared.value(MangaPage.self, for: "popular:\(sourceID)"),
+                  token == request, results.isEmpty else { return }
+            results = stored.mangas
+            canLoadMore = stored.hasNextPage
+        }
+    }
+
+    /// One listing page, from the source's search when there is a query and
+    /// its popular feed otherwise.
+    private func listingPage(sourceID: UInt64, term: String?, page: Int64) async throws -> MangaPage {
+        try await Task.detached(priority: .userInitiated) {
+            if let term {
+                return try Core.searchPage(sourceID: sourceID, query: term, page: page)
+            }
+            return try Core.popularPage(sourceID: sourceID, page: page)
+        }.value
+    }
+
+    /// Fetches the next listing page and appends it, keeping the grid's scroll
+    /// position. Pages are deduplicated, so a source that repeats a title
+    /// across pages cannot show it twice.
+    private func loadMore() {
+        guard canLoadMore, !loadingMore, !busy, selection != 0 else { return }
+        let sourceID = selection
+        let term = activeQuery
+        let token = request
+        let page = loadedPage + 1
+        loadingMore = true
+        moreFailure = nil
+
+        Task {
+            do {
+                let listing = try await listingPage(sourceID: sourceID, term: term, page: page)
+                guard token == request else { return }
+                let known = Set(results.map(\.id))
+                let fresh = listing.mangas.filter { !known.contains($0.id) }
+                results += fresh
+                loadedPage = page
+                loadingMore = false
+
+                guard listing.hasNextPage else {
+                    canLoadMore = false
+                    duplicatePages = 0
+                    return
+                }
+                if fresh.isEmpty {
+                    // A listing can shift between requests, so one page that
+                    // only repeats what is shown is not the end. Ask for the
+                    // next page automatically a few times, then keep the
+                    // manual button so the feed never dead-ends.
+                    duplicatePages += 1
+                    canLoadMore = true
+                    if duplicatePages < 3 { loadMore() }
+                    return
+                }
+                duplicatePages = 0
+                canLoadMore = true
+            } catch {
+                guard token == request else { return }
+                loadingMore = false
+                moreFailure = "Couldn’t load more. \(error.localizedDescription)"
+            }
+        }
+    }
+
     private func retry() {
         if sources.isEmpty {
             loadSources()
         } else {
             load(query: activeQuery)
+        }
+    }
+}
+
+/// The "For you" row: MangaBaka's picks from the reader's own series, drawn
+/// like any other shelf. Shown on the home screen and in the Library.
+private struct ForYouShelf: View {
+    let suggestions: [BakaSuggestion]
+    let loading: Bool
+    /// Retries a shelf that came back empty, so a network hiccup does not look
+    /// like there is nothing to recommend.
+    let retry: () -> Void
+    let onOpen: (BakaSuggestion) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text("For you").font(.title3.bold())
+                Spacer(minLength: 12)
+                Link("From MangaBaka", destination: MangaBaka.site)
+                    .font(.caption)
+            }
+            .padding(.horizontal, 14)
+
+            if suggestions.isEmpty && loading {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Finding titles like the ones you read…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 14)
+            } else if suggestions.isEmpty {
+                HStack(spacing: 10) {
+                    Text("No recommendations yet.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("Try Again", action: retry).font(.caption)
+                }
+                .padding(.horizontal, 14)
+            } else {
+                ScrollView(.horizontal) {
+                    LazyHStack(alignment: .top, spacing: 2) {
+                        ForEach(suggestions) { suggestion in
+                            Button {
+                                onOpen(suggestion)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 0) {
+                                    CoverCard(manga: suggestion.card).equatable()
+                                    Text("Because you read \(suggestion.because)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 8)
+                                }
+                                .frame(width: 148)
+                                .accessibilityElement(children: .combine)
+                            }
+                            .buttonStyle(CardButtonStyle())
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                }
+                .scrollIndicators(.never)
+            }
         }
     }
 }
@@ -1428,14 +1940,6 @@ struct CoverCard: View, Equatable {
             .background(.black.opacity(0.7), in: RankTag())
     }
 
-    private func placeholder(icon: String) -> some View {
-        ZStack {
-            Rectangle().fill(.quaternary)
-            Image(systemName: icon)
-                .font(.system(size: 20, weight: .light))
-                .foregroundStyle(.tertiary)
-        }
-    }
 }
 
 /// The site's ranked-window chips (`7d` / `1m` / `3m`), which re-rank every
@@ -1478,9 +1982,10 @@ private struct DiscoverView: View {
     let onOpen: (UInt64, Manga) -> Void
     @State private var text = ""
     @State private var useAI = false
-    @State private var endpoint = "https://api.z.ai/api/paas/v4"
-    @State private var model = "glm-4-flash"
-    @State private var key = ""
+    /// The endpoint, model and key are the ones in Settings: one store, so the
+    /// two screens cannot disagree.
+    @ObservedObject private var ai = AISettings.shared
+    @State private var aiKey = ""
     @State private var recommendations: [Recommendation] = []
     @State private var busy = false
     @State private var error: String?
@@ -1506,6 +2011,15 @@ private struct DiscoverView: View {
     @State private var searchText = ""
     /// Site page opened in the in-app browser sheet.
     @State private var browserLink: BrowserLink?
+    /// Reading positions and saved series, which the For You shelf is built
+    /// from: the reader's own taste is what it recommends away from.
+    @ObservedObject private var library = LibraryStore.shared
+    @State private var suggestions: [BakaSuggestion] = []
+    @State private var suggestionsLoading = true
+    /// The recommendation whose lookup sheet is open, and a source match chosen
+    /// from it that waits for that sheet to dismiss.
+    @State private var suggestionLookup: BakaSuggestion?
+    @State private var pendingSuggestion: (sourceID: UInt64, manga: Manga)?
 
     private struct Lookup: Identifiable {
         let id = UUID()
@@ -1524,6 +2038,9 @@ private struct DiscoverView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 Text("Discover").font(.title.bold())
+                if suggestionsLoading || !suggestions.isEmpty {
+                    forYou
+                }
                 if comick != nil {
                     comickShelves
                     Divider().padding(.vertical, 2)
@@ -1536,17 +2053,25 @@ private struct DiscoverView: View {
                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(.secondary.opacity(0.3)))
                 Toggle("Use AI", isOn: $useAI)
                 if useAI {
-                    Text("Requires an API key for an OpenAI-compatible provider. The pasted text is sent to that provider and charges may apply. The key is kept only for this session.")
+                    Text(ai.configured
+                         ? "The pasted text is sent to \(ai.model) at this endpoint and charges may apply."
+                         : "No AI key yet. Add one in Settings → AI recommendations, or leave this off.")
                         .font(.caption).foregroundStyle(.secondary)
-                    TextField("HTTPS endpoint", text: $endpoint)
-                    TextField("Model", text: $model)
-                    SecureField("API key", text: $key)
+                    TextField("HTTPS endpoint", text: $ai.endpoint)
+                    TextField("Model", text: $ai.model)
+                    SecureField(ai.configured ? "Key saved in the Keychain" : "API key", text: $aiKey)
+                    if !aiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button("Save Key") {
+                            ai.setKey(aiKey)
+                            aiKey = ""
+                        }
+                    }
                 } else {
                     Text("Local pattern matching; no API key required.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Button("Find recommendations") { scan() }
-                    .disabled(busy || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (useAI && key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                    .disabled(busy || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (useAI && !ai.configured))
                 if busy { ProgressView("Reading thread…") }
                 if let error { Text(error).foregroundStyle(.red) }
                 if searched && recommendations.isEmpty && !busy && error == nil {
@@ -1566,6 +2091,7 @@ private struct DiscoverView: View {
             }.padding()
         }
         .task(id: comick?.id) { await loadComick() }
+        .task(id: recommendationKey) { await loadSuggestions() }
         .safeAreaInset(edge: .top, spacing: 0) {
             if let turboStatus {
                 HStack {
@@ -1589,6 +2115,17 @@ private struct DiscoverView: View {
         .sheet(item: $browserLink) { link in
             InAppBrowser(url: link.url)
         }
+        .sheet(item: $suggestionLookup, onDismiss: openPendingSuggestion) { suggestion in
+            SourceLookupSheet(
+                title: suggestion.series.name,
+                note: "Because you read \(suggestion.because)",
+                site: suggestion.series.site,
+                sources: sources,
+                preferring: UInt64(preferredSource) ?? 0
+            ) { sourceID, manga in
+                pendingSuggestion = (sourceID, manga)
+            }
+        }
     }
 
     /// The catalog-only source whose feeds fill the Discover shelves.
@@ -1600,6 +2137,62 @@ private struct DiscoverView: View {
         let readable = sources.filter { !$0.browseOnly }
         guard let preferred = readable.first(where: { String($0.id) == preferredSource }) else { return readable }
         return [preferred] + readable.filter { $0.id != preferred.id }
+    }
+
+    /// The reader's own series as MangaBaka seeds: what was read most recently
+    /// first, then the saved list, one row per title.
+    private var bakaSeeds: [BakaSeed] {
+        var seen: Set<String> = []
+        var seeds: [BakaSeed] = []
+        for manga in library.history.map(\.manga) + library.saved.map(\.manga) {
+            let key = MangaBaka.normalized(manga.title)
+            guard !key.isEmpty, seen.insert(key).inserted else { continue }
+            seeds.append(BakaSeed(title: manga.title, altTitles: manga.altTitles))
+            if seeds.count == 8 { break }
+        }
+        return seeds
+    }
+
+    /// Reloads the shelf when the reader's own series change.
+    private var recommendationKey: String {
+        (library.saved.map(\.id) + library.history.map(\.id)).sorted().joined(separator: "|")
+    }
+
+    /// Asks MangaBaka what readers of the library's series also read.
+    private func loadSuggestions() async {
+        let seeds = bakaSeeds
+        guard !seeds.isEmpty else {
+            suggestions = []
+            suggestionsLoading = false
+            return
+        }
+        suggestionsLoading = true
+        let owned = library.saved.map(\.manga) + library.history.map(\.manga)
+        let excluding = Set(owned.flatMap { [$0.title] + $0.altTitles }.map(MangaBaka.normalized))
+        let found = await MangaBaka.recommendations(seeds: seeds, excluding: excluding)
+        guard !Task.isCancelled else { return }
+        suggestions = found
+        suggestionsLoading = false
+    }
+
+    /// MangaBaka's picks from the reader's own series. A pick opens by finding
+    /// it on a reading source, because MangaBaka only lists it.
+    private var forYou: some View {
+        ForYouShelf(
+            suggestions: suggestions,
+            loading: suggestionsLoading,
+            retry: { Task { await loadSuggestions() } }
+        ) { suggestion in
+            suggestionLookup = suggestion
+        }
+    }
+
+    /// Opens the source match picked in a recommendation's sheet once that
+    /// sheet has finished dismissing.
+    private func openPendingSuggestion() {
+        guard let pending = pendingSuggestion else { return }
+        pendingSuggestion = nil
+        onOpen(pending.sourceID, pending.manga)
     }
 
     @ViewBuilder
@@ -1667,10 +2260,23 @@ private struct DiscoverView: View {
         let id = comick.id
         comickLoading = true
         comickError = nil
+        // The shelves this source gave last time draw at once; the fresh copy
+        // lands behind them.
+        if comickSections.isEmpty {
+            if let stored = await SourceCache.shared.value([String].self, for: "windows:\(id)") {
+                comickWindows = stored
+            }
+            let index = comickWindows.isEmpty ? 0 : max(0, min(windowIndex, comickWindows.count - 1))
+            if let stored = await SourceCache.shared.value([MangaSection].self, for: "sections:\(id):\(index)") {
+                comickSections = stored
+                comickLoaded = true
+            }
+        }
         do {
             comickWindows = try await Task.detached(priority: .userInitiated) {
                 try Core.windows(sourceID: id)
             }.value
+            await SourceCache.shared.store(comickWindows, for: "windows:\(id)")
             let index = comickWindows.isEmpty ? 0 : min(windowIndex, comickWindows.count - 1)
             if !comickWindows.isEmpty {
                 windowIndex = index
@@ -1678,9 +2284,14 @@ private struct DiscoverView: View {
             comickSections = try await Task.detached(priority: .userInitiated) {
                 try Core.sections(sourceID: id, window: index)
             }.value
+            await SourceCache.shared.store(comickSections, for: "sections:\(id):\(index)")
             comickLoaded = true
         } catch {
-            comickError = error.localizedDescription
+            // Shelves already on screen stay there: only a first load with
+            // nothing to show reports the failure.
+            if comickSections.isEmpty {
+                comickError = error.localizedDescription
+            }
         }
         comickLoading = false
     }
@@ -1919,7 +2530,9 @@ private struct DiscoverView: View {
 
     private func scan() {
         let thread = text
-        let ai = useAI ? DiscoverAI(base_url: endpoint, model: model, key: key) : nil
+        let ai = useAI && self.ai.configured
+            ? DiscoverAI(base_url: self.ai.endpoint, model: self.ai.model, key: self.ai.key)
+            : nil
         busy = true
         error = nil
         recommendations = []
@@ -1945,20 +2558,30 @@ private struct DiscoverView: View {
 /// on the grid and the series screen open, to the user.
 @MainActor
 private final class SiteCheckProbe {
+    /// Names this attempt, so a late expiry cannot clear a newer probe.
+    let id = UUID()
     let webView: WKWebView
     private let host: String
     private let onPass: (String, String) -> Void
+    /// Called when the budget runs out, so the host can drop this probe and
+    /// its hidden WebView and a later check can start.
+    private let onExpire: (UUID) -> Void
     private var finished = false
 
     /// Long enough for a page and its check to run, short enough that the user
     /// is not left wondering whether anything happened.
     private static let budget = 20
 
-    init(url: URL, onPass: @escaping (String, String) -> Void) {
+    init(
+        url: URL,
+        onPass: @escaping (String, String) -> Void,
+        onExpire: @escaping (UUID) -> Void
+    ) {
         let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 640))
         self.webView = webView
         self.host = url.host ?? ""
         self.onPass = onPass
+        self.onExpire = onExpire
         webView.load(URLRequest(url: url))
 
         Task { @MainActor [weak self] in
@@ -1968,7 +2591,7 @@ private final class SiteCheckProbe {
                 guard let probe = self, !probe.finished else { return }
                 probe.check()
             }
-            self?.stop()
+            self?.expire()
         }
     }
 
@@ -1977,6 +2600,18 @@ private final class SiteCheckProbe {
         guard !finished else { return }
         finished = true
         webView.stopLoading()
+        // A stopped page can still hold its content process; an empty document
+        // and dropping the view lets WebKit release both.
+        webView.loadHTMLString("", baseURL: nil)
+        webView.removeFromSuperview()
+    }
+
+    /// The budget ran out with no pass. The host drops this probe, which is
+    /// what lets a later attempt start at all.
+    private func expire() {
+        guard !finished else { return }
+        stop()
+        onExpire(id)
     }
 
     /// A clearance cookie is what a site hands a browser that passed, so it is

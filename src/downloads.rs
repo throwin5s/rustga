@@ -74,6 +74,20 @@ pub fn read_page(root: &Path, url: &str) -> io::Result<Option<Vec<u8>>> {
         Err(error) => Err(error),
     }
 }
+/// Whether the bytes are an image the reader can later decode.
+///
+/// Only the header is read. A download has to know a page is not an error page,
+/// while decoding its pixels here cost a full decode and an RGBA copy per page
+/// for a cache the reader fills itself when it shows the page.
+fn validate_image(bytes: &[u8]) -> Result<(), String> {
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| error.to_string())?
+        .into_dimensions()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 fn save_image(root: &Path, source: &dyn Source, url: &str) -> Result<(), String> {
     let path = page_path(root, url);
     if path.is_file() {
@@ -86,7 +100,7 @@ fn save_image(root: &Path, source: &dyn Source, url: &str) -> Result<(), String>
         ..Page::default()
     };
     let bytes = source.image(&page).map_err(|e| e.to_string())?;
-    prepare_bytes(root, url, &bytes).map_err(|e| format!("Invalid image: {e}"))?;
+    validate_image(&bytes).map_err(|e| format!("Invalid image: {e}"))?;
     fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     let temporary = path.with_extension("tmp");
     let result = fs::write(&temporary, bytes).and_then(|()| fs::rename(&temporary, path));
@@ -229,6 +243,18 @@ pub fn prepare_page(root: &Path, url: &str) -> Result<PreparedPage, String> {
 mod tests {
     use super::*;
     use crate::{models::MangaPage, source::SourceInfo};
+
+    #[test]
+    fn a_download_rejects_bytes_that_are_not_an_image() {
+        assert!(validate_image(b"<html>not a page</html>").is_err());
+        assert!(validate_image(b"").is_err());
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(3, 4)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        assert!(validate_image(png.get_ref()).is_ok());
+    }
+
     struct OfflineSource {
         info: SourceInfo,
         calls: std::sync::atomic::AtomicUsize,

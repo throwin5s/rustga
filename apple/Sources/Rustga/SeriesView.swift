@@ -1,55 +1,19 @@
 import SwiftUI
 import Foundation
-import CryptoKit
 #if os(macOS)
 import AppKit
 #else
 import UIKit
 #endif
 
-/// Chapter lists are stable once fetched and expensive to rebuild on every
-/// series visit. Keep a small disk copy so the list appears immediately while
-/// the fresh copy is loaded in the background.
-actor ChapterListCache {
-    static let shared = ChapterListCache()
-
-    private let directory: URL
-    private let encoder = JSONEncoder()
-    private let decoder = JSONDecoder()
-
-    init() {
-        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        directory = base.appendingPathComponent("rustga-chapters", isDirectory: true)
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    }
-
-    func chapters(for key: String) -> [Chapter]? {
-        let url = file(for: key)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        guard let chapters = try? decoder.decode([Chapter].self, from: data) else {
-            try? FileManager.default.removeItem(at: url)
-            return nil
-        }
-        return chapters
-    }
-
-    func store(_ chapters: [Chapter], for key: String) {
-        guard let data = try? encoder.encode(chapters) else { return }
-        try? data.write(to: file(for: key), options: .atomic)
-    }
-
-    private func file(for key: String) -> URL {
-        let digest = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
-        return directory.appendingPathComponent(digest)
-    }
-}
-
 /// Series page: details from the source, then the chapter list. Each chapter can
 /// be saved through the core's download worker while the page stays responsive.
 struct SeriesView: View {
     let manga: Manga
     let sourceID: UInt64
+    /// Reading positions and bookmarks, shared with the rest of the app so a
+    /// bookmark here shows up in the Library at once.
+    @ObservedObject var library: LibraryStore
     /// The name of the source this series came from, which the library used to
     /// repeat under every cover.
     let sourceName: String?
@@ -58,6 +22,9 @@ struct SeriesView: View {
     let progress: ReadingProgress?
     /// Marks one chapter read or unread; the host keeps that in the history.
     let onReadState: (Chapter, Bool) -> Void
+    /// Marks a run of chapters in one change, for mark-all, mark-previous and
+    /// the selection mode.
+    let onReadStateMany: ([Chapter], Bool) -> Void
     let onTrack: () -> Void
     let onOpen: (Chapter, [Chapter]) -> Void
     let onBack: () -> Void
@@ -75,7 +42,6 @@ struct SeriesView: View {
     /// Keeps one release per chapter number; the alternative versions stay
     /// available by turning this off.
     @AppStorage("hideDuplicateReleases") private var hideDuplicates = true
-    @AppStorage("savedManga") private var savedManga = Data()
     @AppStorage("seriesCoverArtTheme") private var coverArtTheme = false
     @State private var sortAscending = false
     @State private var descriptionExpanded = false
@@ -83,9 +49,15 @@ struct SeriesView: View {
     @State private var downloadedOnly = false
     @State private var loadedSavedChapters = false
     @State private var scanlatorFilter: Set<String> = []
-    #if os(macOS)
+    /// The group whose release opens for each chapter, when one was picked.
+    @State private var preferredScanlator: String?
     @State private var refreshing = false
-    #endif
+    /// Chapters picked out with "Select Chapters", and the mode itself. Read
+    /// state is not a checkbox on every row: a chapter is read by reading it,
+    /// or from the row's menu, the way Aidoku does it.
+    @State private var selecting = false
+    @State private var selected: Set<String> = []
+    @State private var showCategories = false
 
     @State private var savedChapters: Set<String> = []
     /// Reading time lives in one store, shared with the stats screen, so this
@@ -107,10 +79,12 @@ struct SeriesView: View {
     init(
         manga: Manga,
         sourceID: UInt64,
+        library: LibraryStore,
         sourceName: String? = nil,
         hero: Namespace.ID? = nil,
         progress: ReadingProgress?,
         onReadState: @escaping (Chapter, Bool) -> Void,
+        onReadStateMany: @escaping ([Chapter], Bool) -> Void,
         siteCheckVersion: Int = 0,
         onSiteCheck: @escaping () -> Void = {},
         onCheckNeeded: @escaping (String) -> Void = { _ in },
@@ -120,10 +94,12 @@ struct SeriesView: View {
     ) {
         self.manga = manga
         self.sourceID = sourceID
+        self.library = library
         self.sourceName = sourceName
         self.hero = hero
         self.progress = progress
         self.onReadState = onReadState
+        self.onReadStateMany = onReadStateMany
         self.onTrack = onTrack
         self.onOpen = onOpen
         self.onBack = onBack
@@ -136,14 +112,12 @@ struct SeriesView: View {
 
     private var bookmark: SavedManga { SavedManga(sourceID: sourceID, manga: manga) }
 
+    private var isSaved: Bool { library.isSaved(sourceID: sourceID, manga: manga) }
+
+    /// Saves the series as the page shows it — with the author, description and
+    /// status its details brought — not the thinner listing it was opened from.
     private func toggleBookmark() {
-        var entries = SavedManga.list(in: savedManga)
-        if let index = entries.firstIndex(where: { $0.id == bookmark.id }) {
-            entries.remove(at: index)
-        } else {
-            entries.insert(bookmark, at: 0)
-        }
-        if let data = try? JSONEncoder().encode(entries) { savedManga = data }
+        library.toggleBookmark(sourceID: sourceID, manga: shown)
     }
 
     /// Sources can list the same chapter number from several groups. When one
@@ -152,7 +126,8 @@ struct SeriesView: View {
     /// reliably.
     private var visibleChapters: [Chapter] {
         let list = unreadOnly ? chapterListCandidates.filter { !hasRead($0) } : chapterListCandidates
-        return (hideDuplicates ? Self.preferredReleases(list) : list).sorted(by: chapterOrder)
+        return (hideDuplicates ? Self.preferredReleases(list, preferring: effectivePreference) : list)
+            .sorted(by: chapterOrder)
     }
 
     private var chapterListCandidates: [Chapter] {
@@ -169,14 +144,15 @@ struct SeriesView: View {
     private var nextUnreadDownload: Chapter? {
         guard loadedSavedChapters else { return nil }
         let savedKeys = Set(chapters.lazy.filter { savedChapters.contains($0.url) }.map(\.readingKey))
-        let oldestFirst = Array(Self.newestFirst(Self.preferredReleases(chapters)).reversed())
+        let oldestFirst = Array(Self.newestFirst(Self.preferredReleases(chapters, preferring: effectivePreference)).reversed())
         let start = progress.flatMap { current in
             oldestFirst.firstIndex { $0.readingKey == current.chapter.readingKey }
         } ?? oldestFirst.startIndex
         return oldestFirst[start...].first { !hasRead($0) && !savedKeys.contains($0.readingKey) }
     }
 
-    static func preferredReleases(_ chapters: [Chapter]) -> [Chapter] {
+    static func preferredReleases(_ chapters: [Chapter], preferring scanlator: String? = nil) -> [Chapter] {
+        let wanted = scanlator?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var best: [Float: Chapter] = [:]
         var unnumbered: [Chapter] = []
         for chapter in chapters {
@@ -184,10 +160,18 @@ struct SeriesView: View {
                 unnumbered.append(chapter)
                 continue
             }
-            if let current = best[number], releaseRank(current) <= releaseRank(chapter) { continue }
+            if let current = best[number],
+               choiceRank(current, preferring: wanted) <= choiceRank(chapter, preferring: wanted) { continue }
             best[number] = chapter
         }
         return Array(best.values) + unnumbered
+    }
+
+    /// A release from the group chosen for the series outranks every other
+    /// release of the same chapter number; the automatic order decides the rest.
+    private static func choiceRank(_ chapter: Chapter, preferring wanted: String?) -> Int {
+        if let wanted, scanlatorName(chapter)?.lowercased() == wanted { return -1 }
+        return releaseRank(chapter)
     }
 
     /// Releases hidden by "One release per chapter", keyed by chapter number,
@@ -204,7 +188,7 @@ struct SeriesView: View {
         }
         var extras: [Float: [Chapter]] = [:]
         for (number, group) in groups where group.count > 1 {
-            let primary = Self.preferredReleases(group).first
+            let primary = Self.preferredReleases(group, preferring: effectivePreference).first
             extras[number] = group
                 .filter { $0.id != primary?.id }
                 .sorted {
@@ -217,7 +201,10 @@ struct SeriesView: View {
     /// The reader always needs newest-first order, regardless of how the list
     /// on this page is currently sorted.
     private var readingChapters: [Chapter] {
-        Self.newestFirst(hideDuplicates ? Self.preferredReleases(chapters) : chapters)
+        let deduplicated = hideDuplicates || effectivePreference != nil
+        return Self.newestFirst(deduplicated
+            ? Self.preferredReleases(chapters, preferring: effectivePreference)
+            : chapters)
     }
 
     private func continueReading(_ progress: ReadingProgress) {
@@ -239,6 +226,13 @@ struct SeriesView: View {
 
     private var scanlators: [String] {
         Array(Set(chapters.compactMap { scanlatorName($0) })).sorted()
+    }
+
+    /// The stored group as the chapter list spells it, unless the list no
+    /// longer has it; the automatic order is used then and the name is kept.
+    private var effectivePreference: String? {
+        guard let preferredScanlator else { return nil }
+        return scanlators.first { $0.caseInsensitiveCompare(preferredScanlator) == .orderedSame }
     }
 
     private func scanlatorName(_ chapter: Chapter) -> String? { Self.scanlatorName(chapter) }
@@ -295,10 +289,16 @@ struct SeriesView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(pageBackground)
-        .task { await load() }
+        .task {
+            preferredScanlator = SeriesReleasePreference.scanlator(for: bookmark.id)
+            await load()
+        }
         .task(id: siteCheckVersion) {
             guard siteCheckVersion > 0 else { return }
             await reload()
+        }
+        .sheet(isPresented: $showCategories) {
+            CategoryPickerView(series: bookmark.id, title: shown.title)
         }
     }
 
@@ -319,29 +319,6 @@ struct SeriesView: View {
 
             Spacer(minLength: 8)
 
-            let isSaved = SavedManga.list(in: savedManga).contains { $0.id == bookmark.id }
-            Button(action: toggleBookmark) {
-                Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
-            }
-            .buttonStyle(.glass)
-            .accessibilityLabel(isSaved ? "Remove from Library" : "Save to Library")
-            .help(isSaved ? "Remove from Library" : "Save to Library")
-
-            #if os(macOS)
-            if refreshing {
-                ProgressView()
-                    .controlSize(.small)
-            } else {
-                Button(action: refresh) {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .buttonStyle(.glass)
-                .disabled(loading)
-                .accessibilityLabel("Refresh series")
-                .help("Refresh details and chapters")
-            }
-            #endif
-
             if let note = downloadFailure ?? downloadNote {
                 Text(note)
                     .font(.caption2)
@@ -352,6 +329,16 @@ struct SeriesView: View {
                 Button("Retry failed", action: retryDownloads)
                     .disabled(run != nil)
             }
+
+            if selecting {
+                Button("Done") {
+                    selecting = false
+                    selected.removeAll()
+                }
+                .buttonStyle(.glass)
+            }
+
+            seriesMenu
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 11)
@@ -359,6 +346,59 @@ struct SeriesView: View {
         .overlay(alignment: .bottom) {
             Divider().opacity(0.4)
         }
+    }
+
+    /// Everything the page can do, behind one ellipsis the way Aidoku's series
+    /// page does it.
+    private var seriesMenu: some View {
+        Menu {
+            Section {
+                if isSaved {
+                    Button { showCategories = true } label: {
+                        Label("Edit Categories", systemImage: "folder.badge.gearshape")
+                    }
+                    Button(role: .destructive) { toggleBookmark() } label: {
+                        Label("Remove from Library", systemImage: "bookmark.slash")
+                    }
+                } else {
+                    Button { toggleBookmark() } label: {
+                        Label("Add to Library", systemImage: "bookmark")
+                    }
+                }
+                Button(action: onTrack) { Label("Track Series", systemImage: "link") }
+            }
+            if !chapters.isEmpty {
+                Section {
+                    Button { mark(visibleChapters, read: true) } label: {
+                        Label("Mark All Read", systemImage: "checkmark.circle")
+                    }
+                    Button { mark(visibleChapters, read: false) } label: {
+                        Label("Mark All Unread", systemImage: "circle")
+                    }
+                    Button {
+                        selecting = true
+                    } label: {
+                        Label("Select Chapters", systemImage: "checklist")
+                    }
+                    Button { downloadAll() } label: {
+                        Label("Download All", systemImage: "arrow.down.circle")
+                    }
+                }
+                Section {
+                    Button { refresh() } label: {
+                        Label("Refresh Details", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(refreshing || loading)
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.body.weight(.semibold))
+        }
+        .buttonStyle(.glass)
+        .menuIndicator(.hidden)
+        .accessibilityLabel("Series options")
+        .help("Series options")
     }
 
     private var heroBackdrop: some View {
@@ -425,17 +465,18 @@ struct SeriesView: View {
                     }
 
                     metadata
+                    seriesActions
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            readingAction
-            readProgressLine
-            tags
-
             if let description = shown.description, !description.isEmpty {
                 about(description)
             }
+
+            tags
+            readingAction
+            readProgressLine
         }
         .padding(.horizontal, 26)
         .padding(.top, 26)
@@ -447,7 +488,7 @@ struct SeriesView: View {
             summaryCover
                 .padding(.top, 2)
 
-            VStack(spacing: 9) {
+            VStack(spacing: 10) {
                 Text(shown.title)
                     .font(.title2.bold())
                     .multilineTextAlignment(.center)
@@ -471,20 +512,81 @@ struct SeriesView: View {
                 }
 
                 mobileMetadata
-                readingAction
-                readProgressLine
-                tags
+                seriesActions
             }
             .frame(maxWidth: .infinity)
 
             if let description = shown.description, !description.isEmpty {
                 about(description)
             }
+
+            VStack(spacing: 10) {
+                tags
+                readingAction
+                readProgressLine
+            }
         }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 22)
         .padding(.top, 20)
         .padding(.bottom, 20)
+    }
+
+    /// The buttons Aidoku puts under the title: the library bookmark, which is
+    /// what files the series, and tracking.
+    private var seriesActions: some View {
+        HStack(spacing: 8) {
+            Button {
+                if isSaved {
+                    showCategories = true
+                } else {
+                    toggleBookmark()
+                }
+            } label: {
+                Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 40, height: 32)
+                    .foregroundStyle(isSaved ? Color.white : Color.accentColor)
+                    .background(
+                        isSaved ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color.secondary.opacity(0.18)),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isSaved ? "In the library. Opens categories" : "Add to library")
+            .help(isSaved ? "In the library — opens its categories" : "Add to the library")
+            .contextMenu {
+                if isSaved {
+                    Button { showCategories = true } label: {
+                        Label("Categories", systemImage: "folder")
+                    }
+                    Button(role: .destructive) { toggleBookmark() } label: {
+                        Label("Remove from Library", systemImage: "bookmark.slash")
+                    }
+                }
+            }
+
+            Button(action: onTrack) {
+                Image(systemName: "clock.arrow.2.circlepath")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 40, height: 32)
+                    .foregroundStyle(Color.accentColor)
+                    .background(
+                        Color.secondary.opacity(0.18),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Track Series")
+            .help("Track Series")
+
+            if refreshing {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(width: 32, height: 32)
+                    .accessibilityLabel("Refreshing series")
+            }
+        }
     }
 
     private var mobileMetadata: some View {
@@ -643,30 +745,35 @@ struct SeriesView: View {
         return "\(start)"
     }
 
+    /// The full-width read button Aidoku puts under the description.
     @ViewBuilder
     private var readingAction: some View {
         let reading = readingChapters
-        if let chapter = progress?.chapter ?? reading.last {
-            Button {
-                if let progress {
-                    continueReading(progress)
-                } else {
-                    onOpen(chapter, reading)
-                }
-            } label: {
-                VStack(spacing: 2) {
-                    Label(progress == nil ? "Read First Chapter" : "Continue Reading", systemImage: "book")
-                        .fontWeight(.semibold)
-                    if let progress {
-                        Text("\(chapterTitle(chapter)) · Page \(progress.pageIndex + 1)")
-                            .font(.caption)
-                    }
-                }
-                .frame(maxWidth: .infinity, minHeight: 32)
-                .padding(.vertical, 3)
+        Button {
+            if let progress {
+                continueReading(progress)
+            } else if let next = reading.last(where: { !hasRead($0) }) {
+                onOpen(next, reading)
+            } else if let chapter = reading.first {
+                onOpen(chapter, reading)
             }
-            .buttonStyle(.borderedProminent)
+        } label: {
+            Text(readButtonTitle)
+                .font(.system(size: 14, weight: .medium))
+                .frame(maxWidth: .infinity)
+                .padding(11)
+                .foregroundStyle(.white)
+                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
+        .buttonStyle(.plain)
+        .disabled(reading.isEmpty)
+        .accessibilityLabel(readButtonTitle)
+    }
+
+    private var readButtonTitle: String {
+        if chapters.isEmpty { return loading ? "Loading…" : "No Chapters Available" }
+        if readingChapters.allSatisfy({ hasRead($0) }) { return "All Chapters Read" }
+        return progress == nil ? "Start Reading" : "Continue Reading"
     }
 
     @ViewBuilder
@@ -694,34 +801,28 @@ struct SeriesView: View {
         }
     }
 
+    /// The description, four lines at rest with a "More" under it, the way
+    /// Aidoku shows it: plain text, no box around it.
     private func about(_ text: String) -> some View {
-        Button {
-            descriptionExpanded.toggle()
-        } label: {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack {
-                    Text("About")
-                        .font(.caption.weight(.semibold))
-                    Spacer()
-                    Label(descriptionExpanded ? "Show Less" : "Read More",
-                          systemImage: descriptionExpanded ? "chevron.up" : "chevron.down")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.tint)
-                }
-
-                Text(text)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(descriptionExpanded ? nil : 2)
-                    .fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 6) {
+            Text("About")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .accessibilityAddTraits(.isHeader)
+            Text(text)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .lineLimit(descriptionExpanded ? nil : 4)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+            Button(descriptionExpanded ? "Less" : "More") {
+                withAnimation(.easeInOut(duration: 0.18)) { descriptionExpanded.toggle() }
             }
-            .multilineTextAlignment(.leading)
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
-            .contentShape(Rectangle())
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.plain)
+            .foregroundStyle(.tint)
         }
-        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var chapterList: some View {
@@ -738,6 +839,9 @@ struct SeriesView: View {
                 .padding(.bottom, 32)
             }
             .scrollIndicators(.never)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if selecting { selectionBar }
+            }
             #if os(iOS)
             .refreshable { await reload() }
             #endif
@@ -797,7 +901,9 @@ struct SeriesView: View {
     private func chapterRows(_ visible: [Chapter], lastReadID: String?) -> some View {
         // Unread is a list filter, not a change to the chapter sequence.
         let candidates = chapterListCandidates
-        let reading = Self.newestFirst(hideDuplicates ? Self.preferredReleases(candidates) : candidates)
+        let reading = Self.newestFirst(hideDuplicates
+            ? Self.preferredReleases(candidates, preferring: effectivePreference)
+            : candidates)
         let extras = alternates
         return LazyVStack(spacing: 0) {
             ForEach(visible) { chapter in
@@ -815,11 +921,21 @@ struct SeriesView: View {
     private func chapterMenu(jumpToLastRead: (() -> Void)?) -> some View {
         Menu {
             Section("Chapter Actions") {
-                Button(action: onTrack) { Label("Track Series", systemImage: "link") }
-                let reading = readingChapters
-                if let latest = reading.first, reading.count > 1, latest.id != progress?.chapter.id {
+                let running = readingChapters
+                if !visibleChapters.isEmpty {
+                    Button { mark(visibleChapters, read: true) } label: {
+                        Label("Mark All Read", systemImage: "checkmark.circle")
+                    }
+                    Button { mark(visibleChapters, read: false) } label: {
+                        Label("Mark All Unread", systemImage: "circle")
+                    }
+                    Button { selecting = true } label: {
+                        Label("Select Chapters", systemImage: "checklist")
+                    }
+                }
+                if let latest = running.first, running.count > 1, latest.id != progress?.chapter.id {
                     Button {
-                        onOpen(latest, reading)
+                        onOpen(latest, running)
                     } label: {
                         Label("Read Latest Chapter", systemImage: "book")
                     }
@@ -832,8 +948,28 @@ struct SeriesView: View {
                     }
                     .disabled(isQueued(chapter))
                 }
+                if !visibleChapters.isEmpty {
+                    Button { downloadAll() } label: {
+                        Label("Download All", systemImage: "arrow.down.circle.fill")
+                    }
+                }
                 if let jumpToLastRead { Button("Jump to Last Read", action: jumpToLastRead) }
             }
+            if scanlators.count > 1 {
+                Section("Preferred Scanlator") {
+                    Toggle("Automatic", isOn: Binding(
+                        get: { effectivePreference == nil },
+                        set: { if $0 { setPreferred(nil) } }
+                    ))
+                    ForEach(scanlators, id: \.self) { name in
+                        Toggle(name, isOn: Binding(
+                            get: { effectivePreference == name },
+                            set: { if $0 { setPreferred(name) } }
+                        ))
+                    }
+                }
+            }
+
             Section("Sort") {
                 Toggle("Newest first", isOn: Binding(
                     get: { !sortAscending },
@@ -884,7 +1020,7 @@ struct SeriesView: View {
         .menuIndicator(.hidden)
         #endif
         .foregroundStyle(.tint)
-        .help("Chapter actions, sorting, and filters")
+        .help("Chapter actions, releases, sorting, and filters")
         .accessibilityLabel("Chapter options")
     }
 
@@ -896,6 +1032,124 @@ struct SeriesView: View {
         }
     }
 
+    private func setPreferred(_ name: String?) {
+        preferredScanlator = name
+        SeriesReleasePreference.set(name, for: bookmark.id)
+    }
+
+    // MARK: - Reading state
+
+    /// Marks a run of chapters in one change, which is what the menus and the
+    /// selection mode use.
+    private func mark(_ chapters: [Chapter], read: Bool) {
+        guard !chapters.isEmpty else { return }
+        onReadStateMany(chapters, read)
+    }
+
+    /// Every chapter older than this one: "mark previous" means the ones below
+    /// it in reading order, whatever the list is sorted by.
+    private func olderChapters(than chapter: Chapter) -> [Chapter] {
+        guard let number = chapter.number else { return [] }
+        return chapters.filter {
+            guard let other = $0.number else { return false }
+            return other < number
+        }
+    }
+
+    private func toggleSelection(_ chapter: Chapter) {
+        if selected.contains(chapter.id) {
+            selected.remove(chapter.id)
+        } else {
+            selected.insert(chapter.id)
+        }
+    }
+
+    /// The chapters picked out in selection mode, read or unread in one go.
+    private func markSelected(read: Bool) {
+        let picked = visibleChapters.filter { selected.contains($0.id) }
+        mark(picked, read: read)
+        selected.removeAll()
+    }
+
+    private func downloadSelected() {
+        for chapter in visibleChapters where selected.contains(chapter.id) {
+            startDownload(chapter)
+        }
+        selected.removeAll()
+    }
+
+    /// "Download all" follows the list on screen, and its duplicate-release
+    /// setting, as the README promises.
+    private func downloadAll() {
+        for chapter in visibleChapters {
+            startDownload(chapter)
+        }
+    }
+
+    /// The bottom bar of selection mode: the two read states and download.
+    private var selectionBar: some View {
+        HStack(spacing: 16) {
+            Text(selected.count == 1 ? "1 chapter" : "\(selected.count) chapters")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            Button { markSelected(read: true) } label: {
+                Label("Read", systemImage: "checkmark.circle")
+            }
+            .disabled(selected.isEmpty)
+            Button { markSelected(read: false) } label: {
+                Label("Unread", systemImage: "circle")
+            }
+            .disabled(selected.isEmpty)
+            Button { downloadSelected() } label: {
+                Label("Download", systemImage: "arrow.down.circle")
+            }
+            .disabled(selected.isEmpty)
+        }
+        .font(.callout)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(.bar)
+        .overlay(alignment: .top) { Divider().opacity(0.4) }
+    }
+
+    /// Rows open with the stored group's releases, even while every release is
+    /// shown, so the choice keeps steering the reader. The tapped chapter is
+    /// kept in the list either way.
+    private func open(_ chapter: Chapter, fallback: [Chapter]) {
+        guard let preference = effectivePreference else {
+            onOpen(chapter, fallback)
+            return
+        }
+        onOpen(chapter, Self.readingList(chapterListCandidates, preferring: preference, keeping: chapter))
+    }
+
+    /// Opens a release picked from a chapter's other versions. The group is
+    /// kept for the series and the chapter list is rebuilt around it, so the
+    /// next chapter follows that group in this session too. Picking an
+    /// unlabeled release clears the preference, so the automatic order (an
+    /// official upload first) applies again.
+    private func choose(_ chapter: Chapter) {
+        let name = scanlatorName(chapter)
+        if name != effectivePreference {
+            setPreferred(name)
+        }
+        onOpen(chapter, Self.readingList(chapterListCandidates, preferring: name, keeping: chapter))
+    }
+
+    /// The chapter list a reader gets after a group is chosen: one release per
+    /// number from that group, with the picked chapter kept in its slot even
+    /// when it is not that group's release.
+    static func readingList(_ chapters: [Chapter], preferring scanlator: String?, keeping chapter: Chapter) -> [Chapter] {
+        var list = preferredReleases(chapters, preferring: scanlator)
+        if let number = chapter.number, let index = list.firstIndex(where: { $0.number == number }) {
+            if list[index].id != chapter.id { list[index] = chapter }
+        } else if !list.contains(where: { $0.id == chapter.id }) {
+            list.append(chapter)
+        }
+        return newestFirst(list)
+    }
+
     private var pageBackground: Color {
         #if os(macOS)
         Color(nsColor: .windowBackgroundColor)
@@ -904,28 +1158,26 @@ struct SeriesView: View {
         #endif
     }
 
+    /// One chapter. A chapter is read by reading it: the row has no checkbox,
+    /// and a read chapter simply greys out. Marking by hand lives in the long
+    /// press and in the selection mode, the way Aidoku does it.
     private func row(_ chapter: Chapter, reading: [Chapter], alternates: [Chapter], isLastRead: Bool,
                      isRead: Bool) -> some View {
         HStack(spacing: 10) {
-            // The read mark has a button of its own, so a chapter can be
-            // marked without opening it. It is the fastest way to clear a
-            // backlog, and the check stays visible on the row.
-            Button {
-                onReadState(chapter, !isRead)
-            } label: {
-                Image(systemName: isRead ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 19))
-                    .foregroundStyle(.secondary)
-                    .opacity(isRead ? 1 : 0.45)
+            if selecting {
+                Image(systemName: selected.contains(chapter.id) ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 20))
+                    .foregroundStyle(selected.contains(chapter.id) ? Color.accentColor : Color.secondary)
                     .frame(width: 26, height: 26)
-                    .contentShape(Rectangle())
+                    .accessibilityHidden(true)
             }
-            .buttonStyle(.plain)
-            .help(isRead ? "Mark as unread" : "Mark as read")
-            .accessibilityLabel(isRead ? "Read chapter. Mark as unread" : "Unread chapter. Mark as read")
 
             Button {
-                onOpen(chapter, reading)
+                if selecting {
+                    toggleSelection(chapter)
+                } else {
+                    open(chapter, fallback: reading)
+                }
             } label: {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
@@ -952,12 +1204,13 @@ struct SeriesView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityHint(selecting ? "Selects this chapter" : "Opens this chapter")
 
-            if !alternates.isEmpty {
+            if !alternates.isEmpty && !selecting {
                 Menu {
                     ForEach(alternates) { other in
                         Button(alternateLabel(other)) {
-                            onOpen(other, Self.replacing(chapter, with: other, in: reading))
+                            choose(other)
                         }
                     }
                 } label: {
@@ -975,16 +1228,31 @@ struct SeriesView: View {
                 .accessibilityLabel("\(alternates.count) other releases")
             }
 
-            downloadControl(chapter)
+            if !selecting {
+                downloadControl(chapter)
+            }
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 8)
         .background(isLastRead ? Color.accentColor.opacity(0.10) : .clear)
-        // The same action, for a long press or a right click.
+        // Marking and downloading without opening the chapter, for a long press
+        // or a right click.
         .contextMenu {
             Button(isRead ? "Mark as Unread" : "Mark as Read") {
                 onReadState(chapter, !isRead)
             }
+            if chapter.number != nil {
+                Menu("Mark Previous") {
+                    Button("Read") { mark(olderChapters(than: chapter), read: true) }
+                    Button("Unread") { mark(olderChapters(than: chapter), read: false) }
+                }
+            }
+            Button {
+                startDownload(chapter)
+            } label: {
+                Label("Download", systemImage: "arrow.down.circle")
+            }
+            .disabled(savedChapters.contains(chapter.url) || isQueued(chapter))
         }
     }
 
@@ -992,7 +1260,7 @@ struct SeriesView: View {
     /// under the reading button.
     @ViewBuilder
     private var readProgressLine: some View {
-        let list = hideDuplicates ? Self.preferredReleases(chapters) : chapters
+        let list = hideDuplicates ? Self.preferredReleases(chapters, preferring: effectivePreference) : chapters
         let read = list.filter { hasRead($0) }.count
         let seconds = stats.lifetime(of: bookmark.id)
         let line = Self.readProgressLine(seconds: seconds, read: read, total: list.count)
@@ -1015,15 +1283,6 @@ struct SeriesView: View {
 
     private func alternateLabel(_ chapter: Chapter) -> String {
         scanlatorName(chapter) ?? chapterTitle(chapter)
-    }
-
-    /// Opens an alternate release in the slot its chapter number occupies, so
-    /// the reader keeps the surrounding reading order.
-    private static func replacing(_ primary: Chapter, with alternate: Chapter, in reading: [Chapter]) -> [Chapter] {
-        guard let index = reading.firstIndex(where: { $0.id == primary.id }) else { return reading }
-        var list = reading
-        list[index] = alternate
-        return list
     }
 
     private func chapterTitle(_ chapter: Chapter) -> String {
@@ -1127,16 +1386,25 @@ struct SeriesView: View {
     }
 
     private var cacheKey: String { "\(sourceID):\(manga.url)" }
+    /// What this page keeps on disk: its chapter list and its details.
+    private var chaptersKey: String { "chapters:\(cacheKey)" }
+    private var detailsKey: String { "details:\(cacheKey)" }
 
     private func load() async {
-        if let cached = await ChapterListCache.shared.chapters(for: cacheKey) {
-            chapters = cached
+        // The page opens on the last answers this series gave — the description
+        // as well as the chapters — while the fresh copies are fetched.
+        async let storedChapters = SourceCache.shared.value([Chapter].self, for: chaptersKey)
+        async let storedDetails = SourceCache.shared.value(Manga.self, for: detailsKey)
+        if let stored = await storedChapters {
+            chapters = stored
             loading = false
+        }
+        if let stored = await storedDetails, detail == nil {
+            detail = stored
         }
         await reload()
     }
 
-    #if os(macOS)
     private func refresh() {
         guard !reloading, !refreshing else { return }
         refreshing = true
@@ -1145,7 +1413,6 @@ struct SeriesView: View {
             refreshing = false
         }
     }
-    #endif
 
     /// Chapters, details and the saved-chapter list do not depend on each
     /// other, so load them together. The chapter list stops showing its
@@ -1179,7 +1446,7 @@ struct SeriesView: View {
             scanlatorFilter.formIntersection(Set(loaded.compactMap { scanlatorName($0) }))
             loading = false
             message = nil
-            await ChapterListCache.shared.store(loaded, for: key)
+            await SourceCache.shared.store(loaded, for: "chapters:\(key)")
         } catch {
             loading = false
             if chapters.isEmpty {
@@ -1201,6 +1468,10 @@ struct SeriesView: View {
         }.value
         if let loaded {
             detail = loaded
+            await SourceCache.shared.store(loaded, for: detailsKey)
+            // A series saved from its listing gets the author and description
+            // its details just brought.
+            if isSaved { library.refreshSaved(sourceID: sourceID, manga: loaded) }
         }
     }
 
