@@ -18,7 +18,11 @@ if [ ! -f "$icon" ] || [ apple/AppIcon.png -nt "$icon" ]; then
     sips -z "$size" "$size" apple/AppIcon.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
     sips -z $((size * 2)) $((size * 2)) apple/AppIcon.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
   done
-  iconutil -c icns "$iconset" -o "$icon" >/dev/null 2>&1 || true
+  # Keep going without an icon rather than failing the launch, but say so:
+  # a silent failure leaves the Dock showing whatever icon it had before.
+  if ! iconutil -c icns "$iconset" -o "$icon" >/dev/null 2>&1; then
+    echo "warning: could not rebuild AppIcon.icns; the previous icon stays" >&2
+  fi
   rm -rf "$(dirname "$iconset")"
 fi
 
