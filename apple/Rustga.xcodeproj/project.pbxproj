@@ -24,6 +24,7 @@
 		A0000000000000000000002E /* Secrets.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000001E /* Secrets.swift */; };
 		A0000000000000000000002F /* LibraryCategories.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000001F /* LibraryCategories.swift */; };
 		A00000000000000000000050 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000051 /* Assets.xcassets */; };
+		A00000000000000000000061 /* MangaBakaImport.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000060 /* MangaBakaImport.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -45,6 +46,7 @@
 		A0000000000000000000001E /* Secrets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Secrets.swift; sourceTree = "<group>"; };
 		A0000000000000000000001F /* LibraryCategories.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryCategories.swift; sourceTree = "<group>"; };
 		A00000000000000000000051 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		A00000000000000000000060 /* MangaBakaImport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MangaBakaImport.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -93,6 +95,7 @@
 				A0000000000000000000001D /* AISettings.swift */,
 				A0000000000000000000001E /* Secrets.swift */,
 				A0000000000000000000001F /* LibraryCategories.swift */,
+				A00000000000000000000060 /* MangaBakaImport.swift */,
 				A00000000000000000000051 /* Assets.xcassets */,
 			);
 			path = Sources/Rustga;
@@ -194,6 +197,7 @@
 				A0000000000000000000002D /* AISettings.swift in Sources */,
 				A0000000000000000000002E /* Secrets.swift in Sources */,
 				A0000000000000000000002F /* LibraryCategories.swift in Sources */,
+				A00000000000000000000061 /* MangaBakaImport.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -6,6 +6,12 @@ let package = Package(
     platforms: [.macOS("26.0")],
     targets: [
         .systemLibrary(name: "RustgaCore", path: "Sources/RustgaCore"),
+        .testTarget(
+            name: "RustgaTests",
+            dependencies: ["Rustga"],
+            path: "Tests/RustgaTests",
+            exclude: ["Fixtures"]
+        ),
         .executableTarget(
             name: "Rustga",
             dependencies: ["RustgaCore"],

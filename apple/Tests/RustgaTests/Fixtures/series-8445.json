@@ -1,0 +1,75 @@
+{
+  "status": 200,
+  "data": {
+    "id": 8445,
+    "state": "active",
+    "merged_with": null,
+    "type": "manga",
+    "canonical_url": "https://mangabaka.org/manga/8445/See-You-Again-Tomorrow-Mr-Policeman",
+    "titles": [
+      {
+        "language": "en",
+        "traits": [],
+        "title": "I Got You, Policeman",
+        "note": null,
+        "is_primary": false
+      },
+      {
+        "language": "vi",
+        "traits": [],
+        "title": "Mai gặp lại nhé, anh cảnh sát tuần tra",
+        "note": null,
+        "is_primary": true
+      },
+      {
+        "language": "en",
+        "traits": [],
+        "title": "Officer, See You Again Tomorrow",
+        "note": null,
+        "is_primary": false
+      },
+      {
+        "language": "ja-Latn",
+        "traits": [
+          "native"
+        ],
+        "title": "Omawari-san, Mata Ashita",
+        "note": null,
+        "is_primary": true
+      },
+      {
+        "language": "en",
+        "traits": [
+          "official"
+        ],
+        "title": "See You Again Tomorrow, Mr. Policeman",
+        "note": null,
+        "is_primary": true
+      },
+      {
+        "language": "ja",
+        "traits": [
+          "native"
+        ],
+        "title": "お巡りさん、また明日",
+        "note": null,
+        "is_primary": true
+      }
+    ],
+    "links": [
+      {
+        "id": "019dbbe0-f69c-74e2-a9b8-b02334387e41",
+        "url": "https://mangaplaza.com/title/0303011132",
+        "name": "mangaplaza.com",
+        "name_display": "MangaPlaza",
+        "type": "webplatform",
+        "language": "en"
+      }
+    ],
+    "authors": [
+      "Mojio Ikejiri"
+    ],
+    "total_chapters": 7,
+    "original_language": "ja"
+  }
+}

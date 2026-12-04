@@ -35,6 +35,10 @@ struct MangaBakaLibraryRow: Identifiable {
     let titles: [BakaTitle]
     let type: String?
     let progress: Double?
+    /// `merged` means MangaBaka folded this series into another one.
+    var state: String? = nil
+    /// The series' page on MangaBaka, for the import report.
+    var canonicalURL: String? = nil
 
     var altTitles: [String] { titles.map(\.title) }
 }
@@ -231,6 +235,18 @@ private enum TrackerAPI {
             if rows.count < 100 { break }
         }
         return entries
+    }
+
+    /// One page of the reader's library change feed: what changed since a
+    /// stored cursor, with the cursor to continue from. Read-only.
+    static func mangaBakaChangesPage(token: String, personal: Bool,
+                                     cursor: String?) async throws -> BakaChangesPage {
+        var parts = URLComponents(string: "https://api.mangabaka.org/v2/my/library/changes")!
+        var items = [URLQueryItem(name: "limit", value: "250")]
+        if let cursor { items.append(URLQueryItem(name: "cursor", value: cursor)) }
+        parts.queryItems = items
+        let data = try await request(parts.url!, token: token, personal: personal)
+        return try JSONDecoder().decode(BakaChangesPage.self, from: data)
     }
 
     /// Writes many library entries at once: progress raises, or new entries
@@ -635,9 +651,24 @@ final class TrackingStore: ObservableObject {
                 title: row.series.name,
                 titles: row.series.titles,
                 type: row.series.type,
-                progress: row.entry?.progress_chapter
+                progress: row.entry?.progress_chapter,
+                state: row.series.state,
+                canonicalURL: row.series.canonicalURL
             )
         }
+    }
+
+    /// The signed-in MangaBaka account, for keying the import ledger to it.
+    var mangaBakaAccountID: String? { accounts[.mangaBaka]?.id }
+
+    /// One page of the MangaBaka change feed, for the incremental import.
+    func mangaBakaChangesPage(cursor: String?) async -> BakaChangesPage? {
+        guard let account = accounts[.mangaBaka] else { return nil }
+        return try? await TrackerAPI.mangaBakaChangesPage(
+            token: account.token,
+            personal: account.personal == true,
+            cursor: cursor
+        )
     }
 
     /// The MangaBaka id each local series is already linked to.
@@ -790,6 +821,7 @@ struct MangaBakaSignIn: View {
 struct TrackingAccountsView: View {
     @ObservedObject var tracking: TrackingStore
     @ObservedObject var libraryStore: LibraryStore
+    @ObservedObject var importer: MangaBakaImporter
     let sources: [SourceRow]
     @Environment(\.dismiss) private var dismiss
     var body: some View {
@@ -799,7 +831,8 @@ struct TrackingAccountsView: View {
                     TrackingAccountRow(tracking: tracking, tracker: tracker)
                 }
                 if tracking.isMangaBakaConnected {
-                    MangaBakaSyncView(tracking: tracking, libraryStore: libraryStore, sources: sources)
+                    MangaBakaSyncView(tracking: tracking, libraryStore: libraryStore,
+                                     importer: importer, sources: sources)
                 }
                 if let status = tracking.autoLinkStatus {
                     Section {

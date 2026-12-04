@@ -166,6 +166,20 @@ private actor LibraryWriter {
 /// the history grows with every page turn, and decoding a blob that size on
 /// every view update was the app's most expensive per-page work. Views read
 /// the decoded arrays; a change is written once, a moment later.
+/// Where the reader's own files live. A launch can point this at a copy
+/// (`RUSTGA_DATA_DIR`) so an import can be tried without touching the real
+/// library; ordinary launches never set it.
+enum RustgaFiles {
+    static var directory: URL {
+        if let path = ProcessInfo.processInfo.environment["RUSTGA_DATA_DIR"], !path.isEmpty {
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("Rustga", isDirectory: true)
+    }
+}
+
 @MainActor
 final class LibraryStore: ObservableObject {
     /// One store for the whole app, so two windows cannot hold different
@@ -189,9 +203,7 @@ final class LibraryStore: ObservableObject {
     private static let legacySaved = "savedManga"
 
     init() {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let directory = base.appendingPathComponent("Rustga", isDirectory: true)
+        let directory = RustgaFiles.directory
         historyFile = directory.appendingPathComponent("reading-history.json")
         savedFile = directory.appendingPathComponent("library.json")
         legacySavedFile = directory.appendingPathComponent("saved-manga.json")
@@ -355,32 +367,18 @@ final class LibraryStore: ObservableObject {
     }
 
     /// Saves a series imported from a tracker at the chapter the tracker has
-    /// reached, marking everything up to it read. A new series joins the end
-    /// of the history rather than the top, because it was not read here.
-    func importProgress(sourceID: UInt64, manga: Manga, chapter: Chapter,
-                        completed: Set<String>) {
+    /// reached, marking everything up to it read. Merging is a union: chapters
+    /// already read here stay read, and the reader is never moved backwards.
+    func mergeRead(sourceID: UInt64, manga: Manga, chapter: Chapter,
+                   chapterKeys keys: Set<String>) {
         let previous = entry(sourceID: sourceID, manga: manga)
-        // Never move the reader backwards: a chapter past the tracker's count
-        // keeps its place, including the page it was left on.
-        var keepPosition = false
-        if let previous {
-            if let old = previous.chapter.number, let new = chapter.number {
-                keepPosition = old >= new
-            } else if previous.chapter.number != nil {
-                keepPosition = true
-            }
-        }
-        let progress = ReadingProgress(
-            sourceID: sourceID,
-            manga: manga,
-            chapter: keepPosition ? previous!.chapter : chapter,
-            pageIndex: keepPosition ? previous!.pageIndex : 0,
-            downloaded: previous?.downloaded ?? false,
-            completedChapters: (previous?.completedChapters ?? []).union(completed)
-        )
+        let progress = ReadingProgress.merged(previous: previous, sourceID: sourceID, manga: manga,
+                                              chapter: chapter, chapterKeys: keys)
         if let index = history.firstIndex(where: { $0.matches(sourceID: sourceID, manga: manga) }) {
             history[index] = progress
         } else {
+            // A newly imported series joins the end of the history rather than
+            // the top, because it was not read here.
             history.append(progress)
         }
         scheduleSave()
@@ -444,6 +442,9 @@ final class LibraryStore: ObservableObject {
         .max()
     }
 
+    /// The files this store owns, so an import can copy them before writing.
+    var files: [URL] { [historyFile, savedFile] }
+
     /// Writes both files now, off the main thread. The debounced save calls
     /// this, and so does the app as it quits, so a quick quit loses no page.
     func flush() {
@@ -492,6 +493,35 @@ struct ReadingProgress: Codable, Equatable, Identifiable {
 
     func matches(sourceID: UInt64, manga: Manga) -> Bool {
         self.sourceID == sourceID && self.manga.id == manga.id
+    }
+
+    /// The state after importing chapters: the union of what was already read
+    /// and what the tracker says, and the further of the two positions. It can
+    /// only add chapters and move forward, never remove or move back.
+    static func merged(previous: ReadingProgress?, sourceID: UInt64, manga: Manga,
+                       chapter: Chapter, chapterKeys keys: Set<String>) -> ReadingProgress {
+        let before = previous?.completedChapters ?? []
+        let merged = before.union(keys)
+        // A merge can only add. If this ever trips, a caller is replacing
+        // history rather than importing into it.
+        assert(merged.isSuperset(of: before), "mergeRead removed completed chapters")
+
+        var keepPosition = false
+        if let previous {
+            if let old = previous.chapter.number, let new = chapter.number {
+                keepPosition = old >= new
+            } else if previous.chapter.number != nil {
+                keepPosition = true
+            }
+        }
+        return ReadingProgress(
+            sourceID: sourceID,
+            manga: manga,
+            chapter: keepPosition ? previous!.chapter : chapter,
+            pageIndex: keepPosition ? previous!.pageIndex : 0,
+            downloaded: previous?.downloaded ?? false,
+            completedChapters: merged
+        )
     }
 
     func chapter(in chapters: [Chapter]) -> Chapter? {

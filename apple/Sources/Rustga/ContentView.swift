@@ -227,6 +227,9 @@ struct ContentView: View {
     @State private var showTrackingAccounts = false
     @State private var showSeriesTracking = false
     @StateObject private var tracking = TrackingStore()
+    /// The MangaBaka library import, owned here so it can run without the
+    /// settings sheet being open.
+    @ObservedObject private var bakaImport = MangaBakaImporter.shared
     /// Reading positions and saved series, held decoded so a page turn does
     /// not decode them again for every view that shows them.
     @ObservedObject private var libraryStore = LibraryStore.shared
@@ -490,19 +493,29 @@ struct ContentView: View {
         // browser-check failure until a retry went through.
         .task {
             loadSources()
+            bakaImport.configure(tracking: tracking, libraryStore: libraryStore, sources: sources)
             solverKey = Secrets.value(for: "solverKey")
             await restoreSitePass()
             applySolver()
             load()
+            // Sources are known now, so a launch can check MangaBaka without
+            // waiting for the library to change.
+            bakaImport.autoImportIfDue(preferredSource: UInt64(discoverPreferredSource) ?? 0)
         }
         // Signing in to a tracker is all tracking should need: the library is
         // linked in the background, and again as it grows.
-        .task(id: trackingKey) { tracking.autoLink(entries: trackingEntries) }
+        .task(id: trackingKey) {
+            tracking.autoLink(entries: trackingEntries)
+            bakaImport.autoImportIfDue(preferredSource: UInt64(discoverPreferredSource) ?? 0)
+        }
         // A page turn is written a moment later; leaving the app writes now.
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
                 libraryStore.flush()
-            } else if failure != nil, !busy, results.isEmpty, sections.isEmpty {
+            } else if phase == .active {
+                bakaImport.autoImportIfDue(preferredSource: UInt64(discoverPreferredSource) ?? 0)
+            }
+            if phase == .active, failure != nil, !busy, results.isEmpty, sections.isEmpty {
                 // Coming back to the app asks the source again, so a check
                 // passed in the browser meanwhile is picked up without a tap.
                 retry()
@@ -548,7 +561,8 @@ struct ContentView: View {
                 .padding(24)
         }
         .sheet(isPresented: $showTrackingAccounts) {
-            TrackingAccountsView(tracking: tracking, libraryStore: libraryStore, sources: sources)
+            TrackingAccountsView(tracking: tracking, libraryStore: libraryStore,
+                                 importer: bakaImport, sources: sources)
         }
         .sheet(isPresented: $showCategories) {
             CategoriesSettingsView()

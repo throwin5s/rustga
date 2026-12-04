@@ -18,6 +18,21 @@ struct BakaCover: Decodable {
     let x250: String?
 }
 
+/// One place a MangaBaka series can be read, bought or looked up. Only full
+/// records carry these, and a `webplatform` link is a page this app's sources
+/// may already know how to open.
+struct BakaLink: Decodable {
+    let nameDisplay: String?
+    let url: String?
+    let type: String?
+    let language: String?
+
+    enum CodingKeys: String, CodingKey {
+        case url, type, language
+        case nameDisplay = "name_display"
+    }
+}
+
 /// A series as the MangaBaka API returns it, trimmed to what the app shows.
 struct BakaSeries: Decodable, Identifiable {
     let id: Int
@@ -27,10 +42,17 @@ struct BakaSeries: Decodable, Identifiable {
     let type: String?
     let authors: [String]?
     let canonicalURL: String?
+    /// `merged` means MangaBaka folded this series into another one.
+    let state: String?
+    let publishedStartDate: String?
+    /// Where the series can be read, bought or looked up. Lean records such as
+    /// library listings leave links out; only full records have them.
+    let links: [BakaLink]?
 
     enum CodingKeys: String, CodingKey {
-        case id, titles, cover, rating, type, authors
+        case id, titles, cover, rating, type, authors, state, links
         case canonicalURL = "canonical_url"
+        case publishedStartDate = "published_start_date"
     }
 
     /// Lean records, such as the entries in a library listing, can leave the
@@ -44,6 +66,9 @@ struct BakaSeries: Decodable, Identifiable {
         type = try container.decodeIfPresent(String.self, forKey: .type)
         authors = try container.decodeIfPresent([String].self, forKey: .authors)
         canonicalURL = try container.decodeIfPresent(String.self, forKey: .canonicalURL)
+        state = try container.decodeIfPresent(String.self, forKey: .state)
+        publishedStartDate = try container.decodeIfPresent(String.self, forKey: .publishedStartDate)
+        links = try container.decodeIfPresent([BakaLink].self, forKey: .links)
     }
 
     /// The English title, falling back the way the site does.
@@ -61,6 +86,13 @@ struct BakaSeries: Decodable, Identifiable {
     }
 
     var thumbnail: String? { cover?.x250 ?? cover?.x150 ?? cover?.raw }
+
+    /// The first year of publication, when MangaBaka knows it. Used only to
+    /// tell two same-named series apart.
+    var year: Int? {
+        guard let text = publishedStartDate, text.count >= 4 else { return nil }
+        return Int(text.prefix(4))
+    }
 
     /// The title's page on MangaBaka, for a pick no reading source has.
     var site: URL? { canonicalURL.flatMap(URL.init(string:)) }
@@ -272,6 +304,15 @@ enum MangaBaka {
         return try JSONDecoder().decode(Envelope<BakaSeries>.self, from: data).data
     }
 
+    /// The full record, which is where links, authors and the merged state
+    /// live. No content-rating filter: a series in the reader's own library
+    /// must resolve whatever its rating.
+    static func fullSeries(_ id: Int) async throws -> BakaSeries {
+        let url = try endpoint("v2/series/\(id)", ["schema": "full"])
+        let data = try await get(url)
+        return try JSONDecoder().decode(Envelope<BakaSeries>.self, from: data).data
+    }
+
     /// Lowercase letters and digits only, one space between words, so
     /// `Frieren: Beyond Journey’s End` and `frieren beyond journey's end`
     /// are the same title to the matcher.
@@ -319,6 +360,37 @@ enum MangaBaka {
         guard (200..<300).contains(http.statusCode) else { throw Failure.status(http.statusCode) }
         return data
     }
+}
+
+/// One item of the reader's library change feed: an entry or a list that was
+/// added, changed or removed since the stored cursor.
+struct BakaChange: Decodable {
+    struct Current: Decodable {
+        let seriesID: Int?
+        let state: String?
+        let progressChapter: Double?
+
+        enum CodingKeys: String, CodingKey {
+            case state
+            case seriesID = "series_id"
+            case progressChapter = "progress_chapter"
+        }
+    }
+
+    let type: String
+    let action: String
+    let current: Current
+}
+
+/// One page of the change feed, with the cursor to continue from.
+struct BakaChangesPage: Decodable {
+    struct Pagination: Decodable {
+        let cursor: String?
+        let more: Bool?
+    }
+
+    let data: [BakaChange]
+    let pagination: Pagination
 }
 
 /// MangaBaka ids the app has already worked out for library titles, kept in
