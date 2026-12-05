@@ -257,7 +257,7 @@ struct MangaBakaSyncView: View {
 
     var body: some View {
         Section("MangaBaka library") {
-            Text("Import adds MangaBaka series you do not have yet from \(preferredName) (or another source when it has no match) and marks every chapter MangaBaka has recorded as read. It only reads MangaBaka, only adds on your side, and lists anything it could not do in the report. Upload sends saved series and any chapter you have read further here.")
+            Text("Import adds MangaBaka series you do not have yet from \(preferredName) (or another source when it has no match) and marks every chapter MangaBaka has recorded as read. It only reads MangaBaka, only adds on your side, and lists anything it could not do in the report, where you can pick that series by hand. A series it misses is tried again on the next run. Upload sends saved series and any chapter you have read further here.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 

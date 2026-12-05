@@ -289,4 +289,62 @@ final class BakaImportTests: XCTestCase {
             return XCTFail("a near miss must not become a match")
         }
     }
+
+    /// MangaBaka and a source often disagree about where a romanized name is
+    /// split into words. Those are the same title, and an exact compare that
+    /// misses them leaves a real series unmatched forever.
+    func testRomanizedNameSplitDifferentlyIsTheSameTitle() {
+        XCTAssertTrue(BakaMatching.sameTitle("Sagaksagak Romance", "Sagak Sagak Romance"))
+        XCTAssertTrue(BakaMatching.titleAgrees(["사각사각 로맨스"], wanted: ["사각사각 로맨스"]))
+        XCTAssertTrue(BakaMatching.titleAgrees(["Draw ing Romance"], wanted: ["Drawing Romance"]))
+        XCTAssertFalse(BakaMatching.sameTitle("Drawing Romance", "Drawing Romances"))
+        XCTAssertFalse(BakaMatching.sameTitle("", "Drawing Romance"))
+    }
+
+    /// Retries walk the whole unresolved list before any series is tried twice,
+    /// so a backlog can never starve the rows at its end.
+    func testRetryWalksEveryUnresolvedSeriesBeforeRepeating() {
+        let ids = [11, 22, 33, 44, 55]
+        var taken: [Int] = []
+        var next = 0
+        for _ in 0..<3 {
+            let step = BakaRetry.take(ids, from: next, limit: 2)
+            taken += step.ids
+            next = step.next
+        }
+        XCTAssertEqual(Set(taken), Set(ids), "every unresolved series is retried")
+        XCTAssertEqual(Array(taken.prefix(5)).count, Set(taken.prefix(5)).count)
+        XCTAssertEqual(BakaRetry.take([], from: 4, limit: 2).ids, [])
+        XCTAssertEqual(BakaRetry.take(ids, from: 0, limit: 0).ids, [])
+    }
+
+    /// A row postponed for budget is as unresolved as a miss, or a backlog
+    /// would forget the rows that never got their search. Decisions such as a
+    /// merge or a conflict are not misses and are never retried.
+    func testPostponedRowsAreRetriedAndDecisionsAreNot() {
+        var report = MangaBakaImportReport(startedAt: Date(), mode: "automatic", preview: false)
+        report.issues = [
+            BakaIssue(kind: .unmatched, bakaID: 3, title: "A", detail: ""),
+            BakaIssue(kind: .ambiguous, bakaID: 1, title: "B", detail: ""),
+            BakaIssue(kind: .deferred, bakaID: 2, title: "C", detail: ""),
+            BakaIssue(kind: .sourceFailed, bakaID: 4, title: "D", detail: ""),
+            BakaIssue(kind: .merged, bakaID: 5, title: "E", detail: ""),
+            BakaIssue(kind: .conflict, bakaID: 6, title: "F", detail: ""),
+            BakaIssue(kind: .progressBeyond, bakaID: 7, title: "G", detail: ""),
+        ]
+        XCTAssertEqual(BakaRetry.unresolved(in: report), [1, 2, 3, 4])
+        XCTAssertEqual(BakaRetry.unresolved(in: nil), [])
+    }
+
+    /// A hand pick can never move an existing link, in either direction: the
+    /// series' own progress and the MangaBaka entry both stay where they are.
+    func testHandPickRefusesToMoveAnExistingLink() {
+        let links = ["1:https://example.com/a": 10, "1:https://example.com/b": 20]
+        XCTAssertEqual(BakaLinkCheck.check(links: links, key: "1:https://example.com/a", bakaID: 10), .ok)
+        XCTAssertEqual(BakaLinkCheck.check(links: links, key: "1:https://example.com/c", bakaID: 30), .ok)
+        XCTAssertEqual(BakaLinkCheck.check(links: links, key: "1:https://example.com/a", bakaID: 11),
+                       .seriesLinkedTo(10))
+        XCTAssertEqual(BakaLinkCheck.check(links: links, key: "1:https://example.com/c", bakaID: 10),
+                       .bakaLinkedTo("1:https://example.com/a"))
+    }
 }

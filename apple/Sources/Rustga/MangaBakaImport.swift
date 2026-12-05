@@ -153,6 +153,8 @@ private struct BakaImportState: Codable {
     var version = 1
     var account: String?
     var cursor: String?
+    /// Where the next run starts retrying the series this one could not place.
+    var retryRotation: Int?
     var lastAutomaticRun: Date?
     var report: MangaBakaImportReport?
 }
@@ -332,9 +334,21 @@ enum BakaMatching {
         return .ambiguous(Array(names))
     }
 
-    /// Whether a link's series title is the one being looked for.
+    /// Whether any of `titles` is one of `wanted`. A title that differs only in
+    /// where a romanized name was split is the same title: MangaBaka writes
+    /// "Sagaksagak Romance" where a source writes "Sagak Sagak Romance", and
+    /// comparing the words as written calls those different series.
     static func titleAgrees(_ titles: [String], wanted: Set<String>) -> Bool {
-        titles.map(MangaBaka.normalized).contains { wanted.contains($0) }
+        titles.contains { title in wanted.contains { sameTitle(title, $0) } }
+    }
+
+    static func sameTitle(_ lhs: String, _ rhs: String) -> Bool {
+        let a = MangaBaka.normalized(lhs)
+        let b = MangaBaka.normalized(rhs)
+        guard !a.isEmpty, !b.isEmpty else { return false }
+        if a == b { return true }
+        return a.replacingOccurrences(of: " ", with: "")
+            == b.replacingOccurrences(of: " ", with: "")
     }
 
     /// How many title words two names share, for naming near misses in the
@@ -361,6 +375,23 @@ enum BakaMatching {
 
     /// The highest a near miss can score, still far from `threshold`.
     static let capped = 70
+}
+
+/// Whether a hand-picked series may take a MangaBaka link. Neither side may
+/// already point somewhere else, so a pick can never silently move a link that
+/// is already carrying the reader's progress.
+enum BakaLinkCheck: Equatable {
+    case ok
+    case seriesLinkedTo(Int)
+    case bakaLinkedTo(String)
+
+    static func check(links: [String: Int], key: String, bakaID: Int) -> BakaLinkCheck {
+        if let other = links[key], other != bakaID { return .seriesLinkedTo(other) }
+        if let owner = links.first(where: { $0.value == bakaID })?.key, owner != key {
+            return .bakaLinkedTo(owner)
+        }
+        return .ok
+    }
 }
 
 /// Where a series might be in a shipped source, with the score it earned.
@@ -539,6 +570,10 @@ final class MangaBakaImporter: ObservableObject {
     @Published private(set) var status: String?
     @Published private(set) var report: MangaBakaImportReport?
     @Published private(set) var lastAutomaticRun: Date?
+    /// A series opened for the reader to place by hand, and why the last pick
+    /// could not be linked.
+    @Published private(set) var matching: BakaMatchRequest?
+    @Published private(set) var matchMessage: String?
 
     private var work: Task<Void, Never>?
     private var state = BakaImportState()
@@ -550,10 +585,6 @@ final class MangaBakaImporter: ObservableObject {
     /// The default check interval, so opening the app repeatedly does not
     /// spend the source search budget on the same misses.
     static let automaticInterval: TimeInterval = 30 * 60
-
-    /// A series no source could match is not searched again for this long.
-    private static let missLifetime: TimeInterval = 7 * 24 * 3600
-    private static let missKey = "mangaBakaImportMisses"
 
     private var folder: URL { RustgaFiles.directory }
 
@@ -609,6 +640,101 @@ final class MangaBakaImporter: ObservableObject {
         }
     }
 
+    // MARK: Picking by hand
+
+    /// Opens the picker for a series the import could not place, so the reader
+    /// can find it under any name they know instead of waiting for a match.
+    func beginMatch(_ issue: BakaIssue) {
+        matchMessage = nil
+        matching = BakaMatchRequest(bakaID: issue.bakaID, title: issue.title)
+        Task { [weak self] in
+            guard let self else { return }
+            let rows: [MangaBakaLibraryRow]?
+            if let fixture = BakaFixture.active {
+                rows = fixture.library.map(\.libraryRow)
+            } else {
+                rows = await self.tracking?.mangaBakaLibraryRows()
+            }
+            guard let row = rows?.first(where: { $0.id == issue.bakaID }),
+                  self.matching?.bakaID == row.id else { return }
+            self.matching = BakaMatchRequest(bakaID: row.id, title: row.title,
+                                             altTitles: row.altTitles, progress: row.progress,
+                                             siteURL: row.canonicalURL)
+        }
+    }
+
+    func cancelMatch() {
+        matching = nil
+        matchMessage = nil
+    }
+
+    /// Links a series the reader picked by hand. The link is written only when
+    /// neither side is already linked to something else, and chapters are
+    /// merged as a union, so nothing read here is ever lost.
+    func resolveMatch(_ request: BakaMatchRequest, sourceID: UInt64, manga: Manga) async {
+        guard let tracking, let libraryStore else { return }
+        matchMessage = nil
+        let detailed = await details(sourceID, manga) ?? manga
+        let key = "\(sourceID):\(detailed.id)"
+        let rows = libraryStore.rows()
+        let links = BakaFixture.active?.links
+            ?? tracking.mangaBakaLinks(for: rows.map(\.series))
+        switch BakaLinkCheck.check(links: links, key: key, bakaID: request.bakaID) {
+        case .ok:
+            break
+        case .seriesLinkedTo(let other):
+            matchMessage = "\(detailed.title) is already linked to MangaBaka series \(other). Pick another series or clear that link first; nothing was changed."
+            return
+        case .bakaLinkedTo(let owner):
+            let name = rows.first { $0.series == owner }?.manga.title ?? "another series"
+            matchMessage = "\(request.title) is already linked to \(name). Nothing was changed."
+            return
+        }
+
+        let list = await chapters(for: LocalSeries(key: key, sourceID: sourceID, manga: detailed))
+        let plan = BakaMapping.plan(chapters: list, progress: request.progress)
+        let already = libraryStore.entry(sourceID: sourceID, manga: detailed)?.completedChapters ?? []
+        let newly = plan.keys.subtracting(already)
+        let saved = libraryStore.isSaved(sourceID: sourceID, manga: detailed)
+
+        if let furthest = plan.furthest, !plan.keys.isEmpty {
+            libraryStore.mergeRead(sourceID: sourceID, manga: detailed,
+                                   chapter: furthest, chapterKeys: plan.keys)
+        }
+        if !saved { libraryStore.toggleBookmark(sourceID: sourceID, manga: detailed) }
+        if BakaFixture.active == nil {
+            tracking.saveMangaBakaLink(request.bakaID, title: request.title, series: key)
+        }
+        libraryStore.flush()
+
+        var detail = "Picked by hand"
+        if let progress = request.progress, progress > 0, plan.furthest == nil {
+            detail += "; MangaBaka is at chapter \(progress) but this source has no numbered chapters that far"
+        }
+        if plan.unnumbered > 0 { detail += "; \(plan.unnumbered) unnumbered chapters skipped" }
+        if list.isEmpty { detail += "; no chapter list could be read, so nothing was marked" }
+        let outcome = BakaOutcome(bakaID: request.bakaID, title: request.title,
+                                  localTitle: detailed.title,
+                                  action: saved ? (newly.isEmpty ? .unchanged : .updated) : .imported,
+                                  chaptersMarked: newly.count,
+                                  chaptersAlreadyRead: plan.keys.intersection(already).count,
+                                  unnumberedSkipped: plan.unnumbered, detail: detail,
+                                  siteURL: request.siteURL)
+
+        if var report {
+            report.issues.removeAll { issue in
+                issue.bakaID == request.bakaID
+                    && [.unmatched, .ambiguous, .sourceFailed].contains(issue.kind)
+            }
+            report.outcomes.removeAll { $0.bakaID == request.bakaID }
+            report.outcomes.insert(outcome, at: 0)
+            self.report = report
+            state.report = report
+            saveState()
+        }
+        matching = nil
+    }
+
     private func finish(_ result: MangaBakaImportReport) {
         report = result
         lastAutomaticRun = state.lastAutomaticRun
@@ -647,6 +773,11 @@ final class MangaBakaImporter: ObservableObject {
         state.account = account
         let reader = BakaReader(tracking: tracking)
 
+        // Series the last run could not place are retried on every run, even a
+        // run that finds no changes: an import that quietly stops trying is how
+        // a series in MangaBaka stays missing from the library for good.
+        let unresolved = BakaRetry.unresolved(in: state.report)
+
         // An automatic run first asks whether anything changed; an unchanged
         // library costs one request instead of a full read.
         var changed: Set<Int>?
@@ -656,7 +787,7 @@ final class MangaBakaImporter: ObservableObject {
             if let feed = await readChanges(reader: reader, from: cursor, report: &report) {
                 changed = feed.ids
                 nextCursor = feed.cursor ?? cursor
-                if feed.ids.isEmpty {
+                if feed.ids.isEmpty, unresolved.isEmpty {
                     report.cursorState = "No changes since the last visit"
                     report.finishedAt = Date()
                     state.lastAutomaticRun = Date()
@@ -701,6 +832,20 @@ final class MangaBakaImporter: ObservableObject {
         } else if let changed {
             targets = rows.filter { changed.contains($0.id) }
         }
+        // Retries start where the last run stopped, a few at a time, so a long
+        // backlog cannot leave the rows at the end of it unsearched forever.
+        var retries: Set<Int> = []
+        if mode != .preview, only == nil, !unresolved.isEmpty {
+            let known = Set(targets.map(\.id))
+            let open = unresolved.filter { !known.contains($0) }
+            let (ids, next) = BakaRetry.take(open, from: state.retryRotation ?? 0, limit: 6)
+            state.retryRotation = next
+            for id in ids {
+                guard let row = rows.first(where: { $0.id == id }) else { continue }
+                targets.append(row)
+                retries.insert(id)
+            }
+        }
 
         if mode != .preview, report.backupFolder == nil {
             report.backupFolder = backupLibrary(libraryStore)
@@ -711,7 +856,6 @@ final class MangaBakaImporter: ObservableObject {
                                links: fixture?.links ?? tracking.mangaBakaLinks(for: localRows.map(\.series)))
         var chapterCache: [String: [Chapter]] = [:]
         var budget = Budget(newSeries: 12, searches: 40)
-        var misses = Self.loadMisses()
 
         for (offset, row) in targets.enumerated() {
             if Task.isCancelled {
@@ -757,13 +901,6 @@ final class MangaBakaImporter: ObservableObject {
                 report.issues.append(contentsOf: result.issues)
 
             case .none:
-                if mode == .automatic, !widened, let tried = misses[String(row.id)],
-                   Date().timeIntervalSince(tried) < Self.missLifetime {
-                    report.outcomes.append(BakaOutcome(bakaID: row.id, title: row.title,
-                                                       action: .unmatched,
-                                                       detail: "Checked recently with no match; tried again after a week"))
-                    continue
-                }
                 if budget.exhausted {
                     let deferred = Self.deferred(row)
                     report.outcomes.append(deferred.outcome)
@@ -772,19 +909,20 @@ final class MangaBakaImporter: ObservableObject {
                 }
                 status = "Searching for \(row.title) · \(offset + 1) of \(targets.count)"
                 let remote = await lookup(reader: reader, row: row)
+                // A retried row asks by every name and the author at once, so
+                // the first search is also the widest one.
                 switch await findInSources(remote, preferredSource: preferredSource,
-                                           widened: widened, budget: &budget) {
+                                           widened: widened || retries.contains(row.id),
+                                           budget: &budget) {
                 case .found(let sourceID, let manga):
                     let result = await add(sourceID: sourceID, manga: manga, remote: remote,
                                            mode: mode, cache: &chapterCache, index: &index,
                                            libraryStore: libraryStore, tracking: tracking)
                     budget.newSeries -= 1
-                    misses[String(row.id)] = nil
                     report.outcomes.append(result.outcome)
                     report.issues.append(contentsOf: result.issues)
 
                 case .ambiguous(let names):
-                    misses[String(row.id)] = Date()
                     report.outcomes.append(BakaOutcome(bakaID: row.id, title: row.title,
                                                        action: .ambiguous,
                                                        detail: "Several possible matches; nothing was added"))
@@ -805,28 +943,27 @@ final class MangaBakaImporter: ObservableObject {
                     report.issues.append(deferred.issue)
 
                 case .failed(let text):
-                    misses[String(row.id)] = Date()
                     report.outcomes.append(BakaOutcome(bakaID: row.id, title: row.title,
                                                        action: .failed, detail: text))
                     report.issues.append(BakaIssue(kind: .sourceFailed, bakaID: row.id,
                                                    title: row.title, detail: text))
 
                 case .none(let candidates):
-                    misses[String(row.id)] = Date()
                     report.outcomes.append(BakaOutcome(bakaID: row.id, title: row.title,
                                                        action: .unmatched,
                                                        detail: "No confident match in any source"))
                     report.issues.append(BakaIssue(kind: .unmatched, bakaID: row.id, title: row.title,
-                                                   detail: "No source has a title that matches well enough to add it safely.",
+                                                   detail: "No source has a title that matches well enough to add it safely. It is retried on later runs, or you can pick it by hand.",
                                                    candidates: candidates))
                 }
             }
         }
 
-        if fixture == nil { Self.saveMisses(misses) }
         if mode != .preview {
             libraryStore.flush()
-            state.cursor = nextCursor
+            // A stopped run keeps its old cursor, so the series it never
+            // reached are still in the next run's change set.
+            if !report.cancelled { state.cursor = nextCursor }
             if mode == .automatic { state.lastAutomaticRun = Date() }
         }
         report.finishedAt = Date()
@@ -1110,7 +1247,7 @@ final class MangaBakaImporter: ObservableObject {
     private func score(_ manga: Manga, remote: BakaRemote, wanted: Set<String>) -> Int {
         let names = ([manga.title] + manga.altTitles).map(MangaBaka.normalized).filter { !$0.isEmpty }
         var score = 0
-        if names.contains(where: wanted.contains) {
+        if BakaMatching.titleAgrees(names, wanted: wanted) {
             score = 100
         } else if qualifies(names, wanted) {
             score = 85
@@ -1235,23 +1372,6 @@ final class MangaBakaImporter: ObservableObject {
         }.value
     }
 
-    // MARK: Misses
-
-    private static func loadMisses() -> [String: Date] {
-        guard let data = UserDefaults.standard.data(forKey: missKey),
-              let decoded = try? JSONDecoder().decode([String: Date].self, from: data)
-        else { return [:] }
-        return decoded
-    }
-
-    private static func saveMisses(_ value: [String: Date]) {
-        let cutoff = Date().addingTimeInterval(-missLifetime)
-        let trimmed = value.filter { $0.value > cutoff }
-        if let data = try? JSONEncoder().encode(trimmed) {
-            UserDefaults.standard.set(data, forKey: missKey)
-        }
-    }
-
     // MARK: Backups and state
 
     /// Copies both library files before a run writes anything, so a bad pass
@@ -1370,6 +1490,14 @@ struct MangaBakaReportView: View {
                                                             .font(.caption2).foregroundStyle(.secondary)
                                                     }
                                                 }
+                                                if issue.kind == .unmatched || issue.kind == .ambiguous
+                                                    || issue.kind == .sourceFailed {
+                                                    Button("Find it by hand…") {
+                                                        importer.beginMatch(issue)
+                                                    }
+                                                    .buttonStyle(.bordered)
+                                                    .font(.caption)
+                                                }
                                                 if issue.kind == .unmatched || issue.kind == .ambiguous {
                                                     Button("Search sources again") {
                                                         importer.retry(bakaID: issue.bakaID,
@@ -1421,6 +1549,14 @@ struct MangaBakaReportView: View {
                 }
             }
         }
+        .sheet(isPresented: Binding(
+            get: { importer.matching != nil },
+            set: { if !$0 { importer.cancelMatch() } }
+        )) {
+            if let request = importer.matching {
+                MangaBakaMatchView(importer: importer, request: request)
+            }
+        }
         #if os(macOS)
         .frame(minWidth: 560, minHeight: 520)
         #endif
@@ -1465,5 +1601,214 @@ enum BakaDiagnostic {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { exit(0) }
         }
         importer.run(mode: mode, preferredSource: sources.first?.id ?? 0)
+    }
+}
+
+// MARK: - Picking by hand
+
+/// Handing out the series a run could not place: a few at a time, starting
+/// where the last run stopped, so every unresolved series is retried before any
+/// of them is tried twice.
+enum BakaRetry {
+    /// The series a run could not place, in a stable order. Merged series,
+    /// conflicts and chapter-list problems are decisions rather than misses, so
+    /// they are left out.
+    static func unresolved(in report: MangaBakaImportReport?) -> [Int] {
+        Array(Set((report?.issues ?? []).compactMap { issue -> Int? in
+            switch issue.kind {
+            case .unmatched, .ambiguous, .sourceFailed, .deferred: return issue.bakaID
+            default: return nil
+            }
+        })).sorted()
+    }
+
+    static func take(_ ids: [Int], from start: Int, limit: Int) -> (ids: [Int], next: Int) {
+        guard !ids.isEmpty, limit > 0 else { return ([], 0) }
+        let offset = ((start % ids.count) + ids.count) % ids.count
+        let rotated = Array(ids[offset...] + ids[..<offset])
+        let taken = Array(rotated.prefix(limit))
+        return (taken, (offset + taken.count) % ids.count)
+    }
+}
+
+/// A series the import could not place, opened for the reader to pick by hand.
+struct BakaMatchRequest: Identifiable {
+    let bakaID: Int
+    let title: String
+    var altTitles: [String] = []
+    var progress: Double?
+    var siteURL: String?
+
+    var id: Int { bakaID }
+}
+
+/// Search the reading sources by any name the reader knows, then link the one
+/// they choose. Nothing is guessed here: the picked series is the link.
+struct MangaBakaMatchView: View {
+    @ObservedObject var importer: MangaBakaImporter
+    let request: BakaMatchRequest
+
+    @State private var query: String
+    @State private var hits: [Hit] = []
+    @State private var searching = false
+    @State private var failures: [String] = []
+    @State private var working = false
+
+    private struct Hit: Identifiable {
+        let source: SourceRow
+        let manga: Manga
+        var id: String { "\(source.id):\(manga.id)" }
+    }
+
+    init(importer: MangaBakaImporter, request: BakaMatchRequest) {
+        self.importer = importer
+        self.request = request
+        _query = State(initialValue: request.title)
+    }
+
+    private var readable: [SourceRow] {
+        importer.sources.filter { !$0.browseOnly }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    TextField("Search a reading source", text: $query)
+                        .onSubmit { Task { await search() } }
+                    Button("Search") { Task { await search() } }
+                        .disabled(searching || query.trimmingCharacters(in: .whitespaces).isEmpty)
+                    if let progress = request.progress, progress > 0 {
+                        Text("MangaBaka is at chapter \(progress.rounded() == progress ? String(Int(progress)) : String(progress)). Picking a series marks chapters up to it read; chapters already read here stay read, and nothing here is removed.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("Link “\(request.title)”")
+                } footer: {
+                    Text("Search by any name the series goes by; a source may list it under a different title.")
+                        .font(.caption)
+                }
+
+                if !request.altTitles.isEmpty {
+                    Section("Names MangaBaka knows") {
+                        ForEach(Array(request.altTitles.prefix(8)), id: \.self) { name in
+                            Button(name) {
+                                query = name
+                                Task { await search() }
+                            }
+                            .font(.caption)
+                        }
+                    }
+                }
+
+                if let message = importer.matchMessage {
+                    Section {
+                        Text(message).font(.caption).foregroundStyle(.red)
+                    }
+                }
+
+                Section("Results") {
+                    if searching {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Searching reading sources…").font(.caption)
+                        }
+                    }
+                    ForEach(hits) { hit in
+                        Button { Task { await choose(hit) } } label: { row(hit) }
+                            .disabled(working)
+                    }
+                    if hits.isEmpty, !searching {
+                        Text("No reading source has “\(query)”.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    if !failures.isEmpty {
+                        Text("Couldn’t search: \(failures.joined(separator: ", "))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("Link by hand")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { importer.cancelMatch() }
+                }
+                if let site = request.siteURL.flatMap(URL.init(string:)) {
+                    ToolbarItem(placement: .primaryAction) {
+                        Link("MangaBaka", destination: site)
+                    }
+                }
+            }
+        }
+        #if os(iOS)
+        .presentationDetents([.large])
+        #else
+        .frame(minWidth: 620, minHeight: 520)
+        #endif
+        .task { await search() }
+    }
+
+    private func row(_ hit: Hit) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(hit.manga.title).font(.subheadline)
+            HStack(spacing: 6) {
+                Text(hit.source.name)
+                if let author = hit.manga.author { Text("· \(author)") }
+                if working { ProgressView().controlSize(.mini) }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+    }
+
+    private func choose(_ hit: Hit) async {
+        working = true
+        await importer.resolveMatch(request, sourceID: hit.source.id, manga: hit.manga)
+        working = false
+    }
+
+    private func search() async {
+        guard !searching else { return }
+        let wanted = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !wanted.isEmpty else {
+            hits = []
+            return
+        }
+        searching = true
+        failures = []
+        var found: [Hit] = []
+        for source in readable {
+            if Task.isCancelled { break }
+            let results = await Task.detached(priority: .userInitiated) {
+                try? Core.search(sourceID: source.id, query: wanted)
+            }.value
+            guard let results else {
+                failures.append(source.name)
+                continue
+            }
+            found += results.map { Hit(source: source, manga: $0) }
+        }
+        hits = found.sorted { lhs, rhs in
+            let left = rank(lhs.manga), right = rank(rhs.manga)
+            if left != right { return left < right }
+            return lhs.manga.title.localizedStandardCompare(rhs.manga.title) == .orderedAscending
+        }
+        searching = false
+    }
+
+    private func rank(_ manga: Manga) -> Int {
+        let names = [manga.title] + manga.altTitles
+        if names.contains(where: { BakaMatching.sameTitle($0, request.title) }) { return 0 }
+        let wanted = MangaBaka.normalized(request.title)
+        if names.contains(where: { name in
+            let other = MangaBaka.normalized(name)
+            return !other.isEmpty && !wanted.isEmpty && (other.hasPrefix(wanted) || wanted.hasPrefix(other))
+        }) { return 1 }
+        return 2
     }
 }
