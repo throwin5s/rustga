@@ -34,10 +34,11 @@ The bookmark on a series page saves it; press it again to file the series into
 categories. Categories are the reader's own shelves, managed under
 **Settings → Categories**.
 
-Four shelves fill themselves from what has been read, so a series never has to be
+Five shelves fill themselves from what has been read, so a series never has to be
 filed by hand: **Reading** (started, chapters left), **Caught Up** (every chapter read
-on a series that is still running), **Completed** (every chapter read on a finished
-series) and **Not Started**.
+on a series that is still running), **Behind** (every chapter had been read, and the
+series has new ones since), **Completed** (every chapter read on a finished series) and
+**Not Started**.
 
 Chapters are marked read by reading them. Marking one earlier, or a range in
 **Select Chapters** mode, lives in the chapter row's menu rather than in a checkbox

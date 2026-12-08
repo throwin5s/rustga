@@ -68,6 +68,10 @@ pub struct Manga {
     /// named against what the source calls it.
     #[serde(default)]
     pub alt_titles: Vec<String>,
+    /// The series' English name, when the source lists one apart from the name
+    /// it shows. The host can display it in place of `title`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub english_title: Option<String>,
 }
 
 impl Manga {

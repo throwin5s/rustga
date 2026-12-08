@@ -45,6 +45,9 @@ struct SeriesView: View {
     @AppStorage("seriesCoverArtTheme") private var coverArtTheme = false
     @State private var sortAscending = false
     @State private var descriptionExpanded = false
+    /// A long title can be tapped to show all of it, and tapped again to put
+    /// it back to its few lines.
+    @State private var titleExpanded = false
     @State private var unreadOnly = false
     @State private var downloadedOnly = false
     @State private var loadedSavedChapters = false
@@ -140,6 +143,7 @@ struct SeriesView: View {
     private func hasRead(_ chapter: Chapter) -> Bool {
         progress?.completedChapters?.contains(chapter.readingKey) == true
     }
+
 
     private var nextUnreadDownload: Chapter? {
         guard loadedSavedChapters else { return nil }
@@ -446,8 +450,14 @@ struct SeriesView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(shown.title)
                         .font(.system(size: 28, weight: .bold))
-                        .lineLimit(3)
+                        .lineLimit(titleExpanded ? nil : 3)
                         .fixedSize(horizontal: false, vertical: true)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.easeInOut(duration: 0.2)) { titleExpanded.toggle() }
+                        }
+                        .help(titleExpanded ? "Show less of the title" : "Show the whole title")
+                        .accessibilityHint(titleExpanded ? "Tap to shorten the title" : "Tap to show the whole title")
 
                     if let sourceName {
                         Label(sourceName, systemImage: "square.grid.2x2")
@@ -492,8 +502,13 @@ struct SeriesView: View {
                 Text(shown.title)
                     .font(.title2.bold())
                     .multilineTextAlignment(.center)
-                    .lineLimit(4)
+                    .lineLimit(titleExpanded ? nil : 4)
                     .fixedSize(horizontal: false, vertical: true)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(.easeInOut(duration: 0.2)) { titleExpanded.toggle() }
+                    }
+                    .accessibilityHint(titleExpanded ? "Tap to shorten the title" : "Tap to show the whole title")
 
                 if let sourceName {
                     Label(sourceName, systemImage: "square.grid.2x2")

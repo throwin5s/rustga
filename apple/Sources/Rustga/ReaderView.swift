@@ -329,6 +329,15 @@ struct ReaderView: View {
     let mangaCover: String?
     /// The series' chapters in reading order, newest first.
     let chapters: [Chapter]
+    /// The page a site check is passed on, when the source has one. A load the
+    /// site refuses opens it here, over the pages, instead of leaving the
+    /// reader to back out to the grid just to get it working again.
+    let siteCheckURL: URL?
+    /// Changes when a check passed in the browser, so the pages it refused ask
+    /// again by themselves.
+    let siteCheckVersion: Int
+    /// Hands the cookies and the user agent a passed check earned to the source.
+    let onSitePass: (String, String) -> Void
     let onBack: () -> Void
     let onProgress: (Chapter, Int, Bool) -> Void
 
@@ -339,14 +348,11 @@ struct ReaderView: View {
     @AppStorage("hideStatusBarInReader") private var hideStatusBarInReader = false
     @AppStorage("hideStatusBarInApp") private var hideStatusBarInApp = false
     @State private var chapter: Chapter
-    /// The chapters the scroll view holds, in reading order. The next one is
-    /// added under the last page while this one is still read, so reading on is
-    /// a scroll rather than a load.
+    /// The chapter the scroll view shows. Opening another chapter replaces it,
+    /// so only that chapter's pages are ever on screen and in memory.
     @State private var segments: [Segment] = []
     /// The chapter the bar names: the one at the top of the scroll view.
     @State private var showing: Chapter
-    /// A chapter below this one is being fetched to be added under it.
-    @State private var appending = false
     /// Page lists fetched ahead of time for the chapter that follows this one.
     @State private var preparedPages: [String: [Page]] = [:]
     @State private var message: String?
@@ -405,15 +411,26 @@ struct ReaderView: View {
     /// When the last double tap zoomed, so the single tap it began cannot open
     /// the bar as well.
     @State private var lastDoubleTap = Date.distantPast
+    /// The site check shown over the pages, opened when the site refuses them.
+    @State private var showSiteCheck = false
+    /// Set once the pages opened a check by themselves. A chapter of refused
+    /// pages then waits for its own button instead of reopening the browser
+    /// for every page that fails.
+    @State private var offeredSiteCheck = false
 
     init(chapter: Chapter, sourceID: UInt64, mangaKey: String, mangaTitle: String,
          mangaCover: String? = nil, chapters: [Chapter], resume: ReadingProgress?,
+         siteCheckURL: URL? = nil, siteCheckVersion: Int = 0,
+         onSitePass: @escaping (String, String) -> Void = { _, _ in },
          onProgress: @escaping (Chapter, Int, Bool) -> Void, onBack: @escaping () -> Void) {
         self.sourceID = sourceID
         self.mangaKey = mangaKey
         self.mangaTitle = mangaTitle
         self.mangaCover = mangaCover
         self.chapters = chapters
+        self.siteCheckURL = siteCheckURL
+        self.siteCheckVersion = siteCheckVersion
+        self.onSitePass = onSitePass
         self.onBack = onBack
         self.onProgress = onProgress
         _resume = State(initialValue: resume)
@@ -475,6 +492,13 @@ struct ReaderView: View {
                     }
                 )
                 .simultaneousGesture(TapGesture().onEnded { singleTap() })
+                .sheet(isPresented: $showSiteCheck) {
+                    if let siteCheckURL {
+                        InAppBrowser(url: siteCheckURL) { pass, userAgent in
+                            onSitePass(pass, userAgent)
+                        }
+                    }
+                }
 
             if showHeader {
                 header
@@ -496,6 +520,13 @@ struct ReaderView: View {
             .zIndex(2)
         }
         .task(id: chapter.id) { await load() }
+        // A check passed in the browser changes the answer the site gives, so
+        // the refused pages ask again rather than waiting for a tap. Their own
+        // task ids carry the version; a chapter with no pages reloads here.
+        .onChange(of: siteCheckVersion) { _, _ in
+            guard message != nil, !loading else { return }
+            Task { await load() }
+        }
         .sheet(isPresented: $showChapters) {
             NavigationStack {
                 List(chapters) { item in
@@ -543,9 +574,21 @@ struct ReaderView: View {
         if loading && pages.isEmpty {
             ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let message, pages.isEmpty {
-            Text(message)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 12) {
+                Text(message)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                HStack(spacing: 10) {
+                    if message.contains("browser check") {
+                        Button("Site check") { openSiteCheck() }
+                            .buttonStyle(.borderedProminent)
+                    }
+                    Button("Try Again") { Task { await load() } }
+                        .buttonStyle(.glass)
+                }
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ZStack(alignment: .bottom) {
                 ScrollViewReader { proxy in
@@ -596,7 +639,7 @@ struct ReaderView: View {
                         if userScrolling && !scrolling {
                             if let visiblePage { pendingPage = visiblePage }
                             saveScrollProgress()
-                            appendIfAtEnd()
+                            openNextIfAtEnd()
                         }
                         userScrolling = scrolling
                     }
@@ -632,7 +675,7 @@ struct ReaderView: View {
                         let atEnd = remaining <= 24
                         if nearEnd != atEnd { nearEnd = atEnd }
                         if userScrolling { scanScroll(new.y - old.y) }
-                        if atEnd { appendIfAtEnd() }
+                        if atEnd { openNextIfAtEnd() }
                         if new.y != old.y { lastScroll = Date() }
                     }
                 }
@@ -666,27 +709,21 @@ struct ReaderView: View {
     /// still lays the pages out again; they stay lazy here so a zoomed chapter
     /// never decodes every page of its length at once.
     private var chapterStack: some View {
-        let firstSegmentID = segments.first?.id
-        return LazyVStack(spacing: 0) {
+        LazyVStack(spacing: 0) {
             ForEach(segments) { segment in
                 // Keyed by the page, which is what the reader's progress is kept by.
                 ForEach(Array(segment.pages.enumerated()), id: \.element.id) { row in
-                    VStack(spacing: 0) {
-                        // The line that says a new chapter starts here, kept inside
-                        // the page so the chapter bar still follows the pages.
-                        if row.offset == 0, segment.id != firstSegmentID {
-                            chapterDivider(segment.chapter)
-                        }
-                        PageImage(sourceID: sourceID, page: row.element,
-                                  zoom: layoutZoom, decodeZoom: zoom,
-                                  viewport: viewport) { visible in
-                            prefetch(after: visible)
-                        }
-                        // Where the page sits in the chapter, so the reader knows
-                        // its top page and can put a zoomed spot back under the
-                        // pointer.
-                        .background { ChapterPageGeometry(page: row.element.id) }
+                    PageImage(sourceID: sourceID, page: row.element,
+                              zoom: layoutZoom, decodeZoom: zoom,
+                              viewport: viewport, siteCheckVersion: siteCheckVersion,
+                              onCheckNeeded: { offerSiteCheck() },
+                              onSiteCheck: { openSiteCheck() }) { visible in
+                        prefetch(after: visible)
                     }
+                    // Where the page sits in the chapter, so the reader knows
+                    // its top page and can put a zoomed spot back under the
+                    // pointer.
+                    .background { ChapterPageGeometry(page: row.element.id) }
                 }
             }
         }
@@ -776,6 +813,11 @@ struct ReaderView: View {
                 .font(.callout)
                 .lineLimit(2)
 
+            if message.contains("browser check") {
+                Button("Site check") { openSiteCheck() }
+                    .buttonStyle(.glass)
+            }
+
             Button("Retry") {
                 nextFailure = nil
                 guard let next = nextChapter else { return }
@@ -861,17 +903,24 @@ struct ReaderView: View {
         lastDoubleTap = Date()
         tapTask?.cancel()
         let next: CGFloat = zoom > 1 ? 1 : 2
-        // The spot clicked in the chapter's own coordinates, which the zoom
-        // multiplies, so the same spot is put back under the pointer.
-        let spot = CGPoint(x: scrolled.x + point.x / max(zoom, 1),
-                           y: scrolled.y + point.y / max(zoom, 1))
-        zoom = next
         #if os(macOS)
+        zoom = next
         // The scroll view magnifies the chapter it already holds, so the pages
         // above and below grow with the one clicked and nowhere has to be laid
-        // out again to keep the spot under the pointer.
-        magnify = ChapterMagnify(scale: next, point: spot)
+        // out again to keep the spot under the pointer. It works the spot out
+        // from its own live position, so a pan it has not reported back yet
+        // cannot move it.
+        magnify = ChapterMagnify(scale: next, point: point)
         #else
+        let current = max(zoom, 1)
+        zoom = next
+        // A phone chapter is laid out at the zoom itself, so the point under
+        // the pointer is already in the zoomed layout and is divided back to
+        // the fitted spot the zoom multiplies. Without that, zooming out
+        // scrolled past the spot by half of where the reader had reached,
+        // which lost their place completely.
+        let spot = CGPoint(x: (scrolled.x + point.x) / current,
+                           y: (scrolled.y + point.y) / current)
         withAnimation(reduceMotion ? nil : .smooth(duration: 0.35)) {
             zoom = next
         }
@@ -888,11 +937,24 @@ struct ReaderView: View {
         #endif
     }
 
-    /// Reading on at the end of the loaded pages adds the chapter below them.
-    private func appendIfAtEnd() {
+    /// Reaching the end of a chapter opens the next one.
+    ///
+    /// The pages are not joined under this chapter: an appended chapter
+    /// inflated the page count, kept every page of it in memory and made a long
+    /// scroll heavier the further the reader went.
+    private func openNextIfAtEnd() {
         guard nearEnd, userScrolling, didScroll, !advancing, !loading,
-              nextFailure == nil else { return }
-        appendNext()
+              nextFailure == nil, let next = nextChapter else { return }
+        finishReading(showing)
+        open(next)
+    }
+
+    /// Marks the chapter being left as read, including a last page too short to
+    /// ever reach the top of the window.
+    private func finishReading(_ chapter: Chapter) {
+        guard let last = segment(of: chapter)?.pages.last,
+              finished.insert(chapter.id).inserted else { return }
+        onProgress(chapter, last.index, true)
     }
 
     private func open(_ next: Chapter) {
@@ -925,80 +987,12 @@ struct ReaderView: View {
         PageImages.shared.prefetch(sourceID: sourceID, pages: Array(segment.pages.prefix(3)))
     }
 
-    /// Reads on into the next chapter by adding its pages under this one, so
-    /// the chapters are one continuous scroll instead of a reload.
-    ///
-    /// The page list is usually already here: the reader fetches it and its
-    /// first images while this chapter is still being read, which is why the
-    /// join is only a layout change.
-    private func appendNext() {
-        guard !appending, let last = segments.last,
-              let next = chapter(after: last.chapter),
-              segment(of: next) == nil else { return }
-        if let ready = preparedPages[next.id] {
-            segments.append(Segment(chapter: next, pages: ready))
-            if let following = chapter(after: next) {
-                prepare(following)
-            }
-            return
-        }
-        appending = true
-        let sourceID = self.sourceID
-        Task {
-            do {
-                let loaded = try await Task.detached(priority: .userInitiated) {
-                    try Core.pages(sourceID: sourceID, chapter: next)
-                }.value
-                guard !Task.isCancelled, segments.last?.chapter.id == last.chapter.id else {
-                    appending = false
-                    return
-                }
-                preparedPages[next.id] = loaded
-                segments.append(Segment(chapter: next, pages: loaded))
-                if let following = chapter(after: next) {
-                    prepare(following)
-                }
-            } catch {
-                guard !Task.isCancelled else {
-                    appending = false
-                    return
-                }
-                nextFailure = "Couldn’t open the next chapter."
-            }
-            appending = false
-        }
-    }
-
-    /// The line between two chapters in the one scroll, so a reader still sees
-    /// where one ends and the next begins.
-    private func chapterDivider(_ chapter: Chapter) -> some View {
-        HStack(spacing: 12) {
-            Rectangle()
-                .fill(.secondary.opacity(0.25))
-                .frame(height: 1)
-            Text(chapter.name.isEmpty ? "Next chapter" : chapter.name)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            Rectangle()
-                .fill(.secondary.opacity(0.25))
-                .frame(height: 1)
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 30)
-    }
-
     private func prefetch(after page: Page) {
         guard let index = pages.firstIndex(where: { $0.id == page.id }) else { return }
         let start = index + 1
         let end = min(start + 3, pages.count)
         if start < end {
             PageImages.shared.prefetch(sourceID: sourceID, pages: Array(pages[start..<end]))
-        }
-        // The chapter that follows is joined to the scroll while this one is
-        // still read, so the reader never stops at a chapter's last page.
-        if index + 8 >= pages.count {
-            appendNext()
         }
     }
 
@@ -1101,7 +1095,6 @@ struct ReaderView: View {
             preparedPages[requested.id] = loaded
             showing = requested
             userScrolling = false
-            appending = false
             zoom = 1
             #if os(macOS)
             // The chapter's scroll view is new, so it starts fitted.
@@ -1116,6 +1109,7 @@ struct ReaderView: View {
             visiblePage = startingPage?.id
             message = loaded.isEmpty ? "This chapter has no pages." : nil
             nextFailure = nil
+            offeredSiteCheck = false
             if let startingPage {
                 onProgress(requested, startingPage.index, false)
                 if let start = loaded.firstIndex(of: startingPage) {
@@ -1129,6 +1123,9 @@ struct ReaderView: View {
             guard !Task.isCancelled, chapter.id == requested.id else { return }
             if pages.isEmpty {
                 message = error.localizedDescription
+                if message?.contains("browser check") == true {
+                    offerSiteCheck()
+                }
             } else {
                 // The next chapter failed to open; keep reading the one that is
                 // already on screen instead of turning the reader blank.
@@ -1161,6 +1158,22 @@ struct ReaderView: View {
         }
     }
 
+    /// Opens the source's check over the pages. A source whose page is not
+    /// known has nothing to open, which is the only case this refuses.
+    private func openSiteCheck() {
+        guard siteCheckURL != nil else { return }
+        showSiteCheck = true
+    }
+
+    /// Opens it by itself, once. The pages call this when the site refuses
+    /// them; a second refused page waits for its own button instead, so a pass
+    /// the site still refuses cannot reopen the browser on a loop.
+    private func offerSiteCheck() {
+        guard !offeredSiteCheck else { return }
+        offeredSiteCheck = true
+        openSiteCheck()
+    }
+
     private struct ScrollMetrics: Equatable {
         let x: CGFloat
         let y: CGFloat
@@ -1182,6 +1195,15 @@ private struct PageImage: View {
     let decodeZoom: CGFloat
     /// The window's own size, which zoom multiplies.
     let viewport: CGSize
+    /// Changes when a site check was passed, so a page that was refused asks
+    /// for its image again instead of holding the error.
+    let siteCheckVersion: Int
+    /// Called when the page's own bytes were refused for a check the reader
+    /// can pass in the browser, so the first such page opens it.
+    let onCheckNeeded: () -> Void
+    /// Opens the check from the page's own button, after the reader's first
+    /// attempt was dismissed.
+    let onSiteCheck: () -> Void
     let onVisible: (Page) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1230,8 +1252,15 @@ private struct PageImage: View {
                     Text("Page \(page.index + 1): \(failed)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Button("Retry") { attempt += 1 }
-                        .buttonStyle(.glass)
+                        .multilineTextAlignment(.center)
+                    HStack(spacing: 8) {
+                        if failed.contains("browser check") {
+                            Button("Site check") { onSiteCheck() }
+                                .buttonStyle(.borderedProminent)
+                        }
+                        Button("Retry") { attempt += 1 }
+                            .buttonStyle(.glass)
+                    }
                 }
                 // The chapter bar floats over the top of the page, so keep the
                 // message and its button in the lower half of the gap.
@@ -1260,8 +1289,9 @@ private struct PageImage: View {
             onVisible(page)
         }
         // The zoom is part of the task's id, so a page shown at 2× is decoded
-        // again, wider: the fitted page on screen stays until it is here.
-        .task(id: "\(page.id)#\(attempt)#\(step)") { await load() }
+        // again, wider: the fitted page on screen stays until it is here. A
+        // passed check is too, so a refused page asks again with new cookies.
+        .task(id: "\(page.id)#\(attempt)#\(step)#\(siteCheckVersion)") { await load() }
     }
 
     private func load() async {
@@ -1283,7 +1313,10 @@ private struct PageImage: View {
             guard !Task.isCancelled else { return }
             // A fitted page that is already on screen stays when a wider decode
             // for a zoom fails.
-            if image == nil { failed = error.localizedDescription }
+            if image == nil {
+                failed = error.localizedDescription
+                if failed?.contains("browser check") == true { onCheckNeeded() }
+            }
         }
     }
 }

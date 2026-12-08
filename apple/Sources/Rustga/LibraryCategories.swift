@@ -105,11 +105,62 @@ final class CategoryStore: ObservableObject {
     }
 }
 
+/// How long each series was when its reader last had all of it read. Only the
+/// fact of having been caught up needs remembering: the chapter counts come
+/// from the whole chapter lists the series page caches, so this is a small
+/// list of series ids and one number each.
+@MainActor
+final class CatchUpStore: ObservableObject {
+    static let shared = CatchUpStore()
+
+    /// `SavedManga.id` → its chapter count the last time every chapter was read.
+    @Published private(set) var counts: [String: Int] = [:]
+
+    private static let key = "caughtUpChapterCounts"
+
+    init() {
+        let stored = UserDefaults.standard.dictionary(forKey: Self.key) ?? [:]
+        counts = stored.compactMapValues { ($0 as? NSNumber)?.intValue }
+    }
+
+    func caughtUpThrough(_ series: String) -> Int? {
+        counts[series]
+    }
+
+    /// Records that the reader has every chapter of a series read. A series
+    /// that is only part read teaches this nothing, so a reader who is partway
+    /// through is never mistaken for one who was caught up.
+    func note(_ series: String, read: Int, total: Int) {
+        guard total > 0, read >= total else { return }
+        // A list shorter than the one this series was caught up on is a stale
+        // or trimmed list, not the series losing chapters. Taking it would move
+        // the catch-up point backwards and invent new chapters later.
+        guard total >= counts[series, default: 0] else { return }
+        guard counts[series] != total else { return }
+        counts[series] = total
+        save()
+    }
+
+    /// Drops series that are no longer saved, so a removed series does not
+    /// leave a row behind for ever.
+    func prune(keeping ids: Set<String>) {
+        let kept = counts.filter { ids.contains($0.key) }
+        guard kept.count != counts.count else { return }
+        counts = kept
+        save()
+    }
+
+    private func save() {
+        UserDefaults.standard.set(counts, forKey: Self.key)
+    }
+}
+
 /// A shelf worked out from reading progress instead of stored, so it is always
 /// right and the reader never has to file anything.
 enum SmartShelf: String, CaseIterable, Identifiable {
     case reading = "Reading"
     case caughtUp = "Caught Up"
+    case behind = "Behind"
     case completed = "Completed"
     case notStarted = "Not Started"
 
@@ -119,6 +170,7 @@ enum SmartShelf: String, CaseIterable, Identifiable {
         switch self {
         case .reading: return "book"
         case .caughtUp: return "checkmark.circle"
+        case .behind: return "arrow.up.circle"
         case .completed: return "flag.checkered"
         case .notStarted: return "circle.dashed"
         }
@@ -126,12 +178,21 @@ enum SmartShelf: String, CaseIterable, Identifiable {
 
     /// The shelf for one series. `total` is 0 while its chapter list is not
     /// known, which puts the series on no smart shelf rather than the wrong one.
-    static func shelf(status: String, read: Int, total: Int) -> SmartShelf? {
+    /// `caughtUpThrough` is how many chapters the series had when the reader
+    /// last had all of it read, so a longer list now means new chapters have
+    /// appeared since and the reader is behind rather than still reading.
+    static func shelf(status: String, read: Int, total: Int, caughtUpThrough: Int? = nil) -> SmartShelf? {
         guard total > 0 else { return nil }
         if read >= total {
             return isFinished(status) ? .completed : .caughtUp
         }
-        return read == 0 ? .notStarted : .reading
+        if read == 0 {
+            return .notStarted
+        }
+        if let caughtUpThrough, total > caughtUpThrough {
+            return .behind
+        }
+        return .reading
     }
 
     /// A series the source has finished publishing, so having read all of it
@@ -230,7 +291,7 @@ struct CategoryPickerView: View {
                     }
                 }
                 Section {
-                    Text("Reading, Caught Up, Completed and Not Started fill themselves from your progress.")
+                    Text("Reading, Caught Up, Behind, Completed and Not Started fill themselves from your progress.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -379,6 +440,7 @@ extension SmartShelf {
         switch self {
         case .reading: return "Started, with chapters left to read."
         case .caughtUp: return "Every chapter read, and the series is still running."
+        case .behind: return "You had read every chapter, and new ones have appeared since."
         case .completed: return "Every chapter read on a finished series."
         case .notStarted: return "Saved but not started."
         }

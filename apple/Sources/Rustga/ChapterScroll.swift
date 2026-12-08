@@ -88,7 +88,10 @@ struct ChapterScrollTarget: Equatable {
 /// scroll extent honest and takes the spot to grow around.
 struct ChapterMagnify: Equatable {
     let scale: CGFloat
-    /// The spot to hold still, in the chapter's own coordinates.
+    /// The spot clicked, in the scroll view's own coordinates. The magnifier
+    /// converts it against the scroll position the view really has, so a pan
+    /// or a pinch the reader's own state has not caught up with cannot move
+    /// the spot.
     let point: CGPoint
     let token = UUID()
 }
@@ -155,7 +158,15 @@ struct ChapterMagnifier: NSViewRepresentable {
             }
             guard let request, request.token != applied else { return }
             applied = request.token
-            scroll.setMagnification(request.scale, centeredAt: request.point)
+            // A point on screen is this much closer together in the document
+            // the scroll view magnifies, and the view's own position is what
+            // says which part of it the pointer is over.
+            let clip = scroll.contentView
+            let spot = NSPoint(
+                x: clip.bounds.origin.x + request.point.x / scroll.magnification,
+                y: clip.bounds.origin.y + request.point.y / scroll.magnification
+            )
+            scroll.setMagnification(request.scale, centeredAt: spot)
             let scale = scroll.magnification
             // The scroll view is being updated here, so the reader's state is
             // told after the update.

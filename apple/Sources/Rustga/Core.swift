@@ -53,6 +53,8 @@ struct Manga: Codable, Identifiable, Hashable {
     var year: Int?
     var endYear: Int?
     var altTitles: [String]
+    /// The series' English name, when the source lists one apart from `title`.
+    var englishTitle: String? = nil
 
     var id: String { url }
 
@@ -69,6 +71,7 @@ struct Manga: Codable, Identifiable, Hashable {
         case thumbnailURL = "thumbnail_url"
         case endYear = "end_year"
         case altTitles = "alt_titles"
+        case englishTitle = "english_title"
     }
 }
 
@@ -188,6 +191,17 @@ final class LibraryStore: ObservableObject {
 
     @Published private(set) var history: [ReadingProgress] = []
     @Published private(set) var saved: [SavedManga] = []
+    /// The series whose set of read chapters changed last, with a counter so a
+    /// second change to the same series is still a change. The host re-reads
+    /// only this series' cached chapter list for its catch-up point.
+    @Published private(set) var readChange: ReadChange?
+
+    struct ReadChange: Equatable {
+        let series: String
+        let count: Int
+    }
+
+    private var readChanges = 0
 
     private let historyFile: URL
     private let savedFile: URL
@@ -307,6 +321,9 @@ final class LibraryStore: ObservableObject {
         guard previous != progress else { return }
         history.removeAll { $0.matches(sourceID: sourceID, manga: manga) }
         history.insert(progress, at: 0)
+        if completed != previous?.completedChapters {
+            noteReadChange(progress.id)
+        }
         scheduleSave()
     }
 
@@ -333,6 +350,9 @@ final class LibraryStore: ObservableObject {
             history[index] = progress
         } else {
             history.append(progress)
+        }
+        if keys != (previous?.completedChapters ?? []) {
+            noteReadChange(progress.id)
         }
         scheduleSave()
     }
@@ -363,6 +383,9 @@ final class LibraryStore: ObservableObject {
         } else {
             history.append(progress)
         }
+        if keys != (previous?.completedChapters ?? []) {
+            noteReadChange(progress.id)
+        }
         scheduleSave()
     }
 
@@ -381,7 +404,18 @@ final class LibraryStore: ObservableObject {
             // the top, because it was not read here.
             history.append(progress)
         }
+        if progress.completedChapters != previous?.completedChapters {
+            noteReadChange(progress.id)
+        }
         scheduleSave()
+    }
+
+    /// Says which series just had chapters marked read or unread, so the host
+    /// can keep that series' catch-up point right without sweeping the whole
+    /// library for it.
+    private func noteReadChange(_ series: String) {
+        readChanges += 1
+        readChange = ReadChange(series: series, count: readChanges)
     }
 
     /// Forgets where every series was left; saved series stay.

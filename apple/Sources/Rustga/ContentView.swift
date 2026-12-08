@@ -233,6 +233,11 @@ struct ContentView: View {
     /// Reading positions and saved series, held decoded so a page turn does
     /// not decode them again for every view that shows them.
     @ObservedObject private var libraryStore = LibraryStore.shared
+    /// Remembers which series were last read to the end, so a longer chapter
+    /// list can put one on the Behind shelf.
+    @ObservedObject private var catchUp = CatchUpStore.shared
+    /// The one-at-a-time refresh of every saved series' chapter list.
+    @ObservedObject private var updater = LibraryUpdater.shared
     @State private var browserLink: BrowserLink?
     @Namespace private var seriesZoom
     #if os(iOS)
@@ -275,6 +280,9 @@ struct ContentView: View {
     @State private var showCategories = false
     /// A site check running in a WebView the user does not see.
     @State private var siteCheck: SiteCheckProbe?
+    /// Sources whose check was already tried off screen and still left the
+    /// source refusing the app, so a failing retry cannot start it again.
+    @State private var probedSiteChecks: Set<UInt64> = []
 
     private struct ReadSession: Identifiable {
         let sourceID: UInt64
@@ -498,6 +506,9 @@ struct ContentView: View {
             await restoreSitePass()
             applySolver()
             load()
+            // An update that is due runs on its own, so a launch keeps the
+            // library's chapter lists fresh without a tap.
+            updater.autoUpdate(entries: libraryStore.saved)
             // Sources are known now, so a launch can check MangaBaka without
             // waiting for the library to change.
             bakaImport.autoImportIfDue(preferredSource: UInt64(discoverPreferredSource) ?? 0)
@@ -508,12 +519,25 @@ struct ContentView: View {
             tracking.autoLink(entries: trackingEntries)
             bakaImport.autoImportIfDue(preferredSource: UInt64(discoverPreferredSource) ?? 0)
         }
+        // Finishing a chapter can make a series caught up. Only that series'
+        // cached list is read again for it, whichever tab the reading was on.
+        .onChange(of: libraryStore.readChange) { _, change in
+            guard let change else { return }
+            Task { await noteCatchUp(for: change.series) }
+        }
+        // A closed series page may have cached a refreshed chapter list; only
+        // that series' entry is read again, not every list in the library.
+        .onChange(of: series?.id) { previous, _ in
+            guard let previous, let entry = libraryStore.saved.first(where: { $0.id == previous }) else { return }
+            Task { await reloadLibraryList(for: entry) }
+        }
         // A page turn is written a moment later; leaving the app writes now.
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
                 libraryStore.flush()
             } else if phase == .active {
                 bakaImport.autoImportIfDue(preferredSource: UInt64(discoverPreferredSource) ?? 0)
+                updater.autoUpdate(entries: libraryStore.saved)
             }
             if phase == .active, failure != nil, !busy, results.isEmpty, sections.isEmpty {
                 // Coming back to the app asks the source again, so a check
@@ -639,7 +663,7 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
                     .textCase(.uppercase)
                 Button("Categories…") { showCategories = true }
-                Text("Shelves for the Library. Reading, Caught Up, Completed and Not Started fill themselves from your progress.")
+                Text("Shelves for the Library. Reading, Caught Up, Behind, Completed and Not Started fill themselves from your progress.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -972,15 +996,20 @@ struct ContentView: View {
         .padding(.bottom, 22)
     }
 
-    /// A source whose site wants a browser check before it serves pages. Comix
-    /// has a page of its own for it; everywhere else the check lives on the
-    /// site's root. The cookie is captured when that sheet closes.
+    /// The page a source's check is passed on. Comix has a page of its own for
+    /// it; everywhere else the check lives on the site's root.
+    private func siteCheckURL(for sourceID: UInt64) -> URL? {
+        guard let source = sources.first(where: { $0.id == sourceID }) else { return nil }
+        let path = source.name == "Comix" ? "/@waf/challenge?return=/" : "/"
+        return URL(string: source.baseUrl + path)
+    }
+
+    /// Opens a source's check in the sheet the user solves. The cookie is
+    /// captured when that sheet closes.
     private func openSiteCheck(sourceID: UInt64) {
         siteCheck?.stop()
         siteCheck = nil
-        guard let source = sources.first(where: { $0.id == sourceID }) else { return }
-        let path = source.name == "Comix" ? "/@waf/challenge?return=/" : "/"
-        guard let url = URL(string: source.baseUrl + path) else { return }
+        guard let url = siteCheckURL(for: sourceID) else { return }
         browserLink = BrowserLink(url: url, sourceID: sourceID)
     }
 
@@ -991,6 +1020,11 @@ struct ContentView: View {
         guard siteCheck == nil, browserLink == nil else { return }
         guard let source = sources.first(where: { $0.id == sourceID }),
               let url = URL(string: source.baseUrl) else { return }
+        // One silent attempt per source. A check that passed and left the site
+        // still refusing is found again by the next probe the moment it asks
+        // for cookies, so retrying it here loaded a hidden page on a loop and
+        // never settled. A source that answers again clears the mark.
+        guard probedSiteChecks.insert(sourceID).inserted else { return }
         siteCheck = SiteCheckProbe(url: url) { pass, userAgent in
             rememberSitePass(sourceID: sourceID, cookie: pass, userAgent: userAgent)
             siteCheck = nil
@@ -1012,6 +1046,26 @@ struct ContentView: View {
         }
         seriesSourceID = selection
         series = manga
+    }
+
+    /// Refreshes every saved series' chapter list with one request at a time,
+    /// so the sources see a trickle rather than a burst. Tapping it again stops
+    /// the run after the request already in flight.
+    private var libraryUpdate: some View {
+        Button {
+            if updater.running {
+                updater.stop()
+            } else {
+                updater.start(entries: libraryStore.saved)
+            }
+        } label: {
+            Label(updater.running ? "Stop" : "Update",
+                  systemImage: updater.running ? "stop.circle" : "arrow.triangle.2.circlepath")
+                .font(.callout)
+        }
+        .fixedSize()
+        .help("Fetch the chapter list of every saved series; it also runs on its own when due")
+        .accessibilityLabel(updater.running ? "Stop updating the library" : "Update every saved series")
     }
 
     /// The library's filters, behind one button: a switch and a sort menu above
@@ -1104,9 +1158,9 @@ struct ContentView: View {
 
     private var library: some View {
         let entries = libraryStore.saved
-        let historyByID = Dictionary(history.map { ("\($0.sourceID):\($0.manga.id)", $0) }, uniquingKeysWith: { first, _ in first })
+        let byID = historyByID()
         let categories = CategoryStore.shared
-        let shelves = smartShelves(entries: entries, historyByID: historyByID)
+        let shelves = smartShelves(entries: entries, historyByID: byID)
         let onShelf = entries.filter { entry in
             guard let shelf else { return true }
             if shelf.isUncategorizedShelf {
@@ -1119,7 +1173,7 @@ struct ContentView: View {
         }
         let visible = onShelf.filter { entry in
             guard libraryUnread, let chapters = libraryChapters[entry.id], !chapters.isEmpty else { return true }
-            let completed = historyByID[entry.id]?.completedChapters ?? []
+            let completed = byID[entry.id]?.completedChapters ?? []
             return chapters.contains { !completed.contains($0.readingKey) }
         }
         let dates = libraryChapters.mapValues { $0.map(\.uploadedAt).max() ?? 0 }
@@ -1133,10 +1187,17 @@ struct ContentView: View {
                     HStack(spacing: 10) {
                         ShelfMenu(selection: $shelf) { showCategories = true }
                         Spacer(minLength: 8)
+                        libraryUpdate
                         libraryFilter
                     }
                     .padding(.horizontal, 20)
                     .padding(.top, 2)
+                    if let note = updater.running ? "Updating \(updater.done) of \(updater.total)…" : updater.report {
+                        Text(note)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 20)
+                    }
                     if libraryUnread || libraryRecentlyUpdated {
                         Text("Based on the last loaded chapter lists. Titles without chapter data stay visible.")
                             .font(.caption).foregroundStyle(.secondary)
@@ -1166,12 +1227,8 @@ struct ContentView: View {
                 .scrollIndicators(.never)
             }
         }
-        .task(id: entries.map(\.id) + [series?.id ?? ""]) {
-            var lists: [String: [Chapter]] = [:]
-            for entry in entries {
-                lists[entry.id] = await SourceCache.shared.value([Chapter].self, for: "chapters:\(entry.id)")
-            }
-            if !Task.isCancelled { libraryChapters = lists }
+        .task(id: shelfListsKey) {
+            await loadShelves()
         }
         #if os(macOS)
         .padding(.top, 70)
@@ -1183,15 +1240,90 @@ struct ContentView: View {
     private func smartShelves(entries: [SavedManga], historyByID: [String: ReadingProgress]) -> [String: SmartShelf] {
         var result: [String: SmartShelf] = [:]
         for entry in entries {
-            guard let chapters = libraryChapters[entry.id], !chapters.isEmpty else { continue }
-            let list = hideDuplicates ? SeriesView.preferredReleases(chapters) : chapters
-            let completed = historyByID[entry.id]?.completedChapters ?? []
-            let read = list.filter { completed.contains($0.readingKey) }.count
-            if let smart = SmartShelf.shelf(status: entry.manga.status, read: read, total: list.count) {
+            guard let parts = shelfParts(entry: entry, historyByID: historyByID, lists: libraryChapters) else { continue }
+            if let smart = SmartShelf.shelf(status: entry.manga.status, read: parts.read,
+                                            total: parts.releases.count,
+                                            caughtUpThrough: catchUp.caughtUpThrough(entry.id)) {
                 result[entry.id] = smart
             }
         }
         return result
+    }
+
+    /// The releases a series is counted over, and how many of them are read.
+    /// The shelves, the sweep and the one-series catch-up all use this, so
+    /// they cannot disagree about whether a series has been read to the end.
+    private func catchUpParts(chapters: [Chapter], completed: Set<String>) -> (releases: [Chapter], read: Int)? {
+        let list = hideDuplicates ? SeriesView.preferredReleases(chapters) : chapters
+        guard !list.isEmpty else { return nil }
+        return (list, list.filter { completed.contains($0.readingKey) }.count)
+    }
+
+    private func shelfParts(entry: SavedManga, historyByID: [String: ReadingProgress],
+                            lists: [String: [Chapter]]) -> (releases: [Chapter], read: Int)? {
+        guard let chapters = lists[entry.id], !chapters.isEmpty else { return nil }
+        let completed = historyByID[entry.id]?.completedChapters ?? []
+        return catchUpParts(chapters: chapters, completed: completed)
+    }
+
+    /// The saved series and finished library updates are what change cached
+    /// chapter lists for the library as a whole. A chapter being read changes
+    /// none of them, and a series page's own list is reloaded on its own.
+    private var shelfListsKey: [String] {
+        libraryStore.saved.map(\.id) + ["update-\(updater.generation)"]
+    }
+
+    /// The history keyed the way a saved entry is.
+    private func historyByID() -> [String: ReadingProgress] {
+        Dictionary(history.map { ("\($0.sourceID):\($0.manga.id)", $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// Loads every saved series' whole chapter list, as the series page cached
+    /// it, and records their catch-up points in the same pass. This is the
+    /// library-wide sweep: it runs when the saved series or a finished update
+    /// change the lists as a group, not when a chapter is read, which re-reads
+    /// only the one series it touched.
+    private func loadShelves() async {
+        let entries = libraryStore.saved
+        var lists: [String: [Chapter]] = [:]
+        for entry in entries {
+            lists[entry.id] = await SourceCache.shared.value([Chapter].self, for: "chapters:\(entry.id)")
+        }
+        guard !Task.isCancelled else { return }
+        libraryChapters = lists
+        recordCatchUps(entries: entries, historyByID: historyByID(), lists: lists)
+    }
+
+    /// Records the catch-up point for one series from its own cached chapter
+    /// list — the whole list its page stored, never a filtered view. One list is
+    /// decoded, so finishing a chapter leaves the rest of the library alone.
+    private func noteCatchUp(for series: String) async {
+        guard let entry = libraryStore.saved.first(where: { $0.id == series }),
+              let chapters = await SourceCache.shared.value([Chapter].self, for: "chapters:\(entry.id)")
+        else { return }
+        let completed = libraryStore.entry(sourceID: entry.sourceID, manga: entry.manga)?.completedChapters ?? []
+        guard !Task.isCancelled,
+              let parts = catchUpParts(chapters: chapters, completed: completed) else { return }
+        catchUp.note(entry.id, read: parts.read, total: parts.releases.count)
+    }
+
+    /// Re-reads one saved series' cached chapter list after its page may have
+    /// refreshed it, instead of reading every list in the library.
+    private func reloadLibraryList(for entry: SavedManga) async {
+        guard let chapters = await SourceCache.shared.value([Chapter].self, for: "chapters:\(entry.id)"),
+              !Task.isCancelled else { return }
+        libraryChapters[entry.id] = chapters
+    }
+
+    /// Notes every series that is read to the end, which is what lets a later,
+    /// longer chapter list put it on Behind instead of Reading.
+    private func recordCatchUps(entries: [SavedManga], historyByID: [String: ReadingProgress],
+                                lists: [String: [Chapter]]) {
+        for entry in entries {
+            guard let parts = shelfParts(entry: entry, historyByID: historyByID, lists: lists) else { continue }
+            catchUp.note(entry.id, read: parts.read, total: parts.releases.count)
+        }
+        catchUp.prune(keeping: Set(entries.map(\.id)))
     }
 
     private var emptyShelfTitle: String {
@@ -1219,7 +1351,13 @@ struct ContentView: View {
                           mangaKey: key, mangaTitle: session.manga.title,
                           mangaCover: session.manga.thumbnailURL,
                           chapters: session.chapters,
-                          resume: session.resume) { chapter, pageIndex, finished in
+                          resume: session.resume,
+                          siteCheckURL: siteCheckURL(for: session.sourceID),
+                          siteCheckVersion: siteCheckVersion,
+                          onSitePass: { pass, userAgent in
+                              rememberSitePass(sourceID: session.sourceID, cookie: pass, userAgent: userAgent)
+                              siteCheckVersion += 1
+                          }) { chapter, pageIndex, finished in
             libraryStore.record(sourceID: session.sourceID, manga: session.manga, chapter: chapter,
                                 pageIndex: pageIndex, downloaded: session.downloaded, finished: finished)
             if finished, let number = chapter.number {
@@ -1269,31 +1407,110 @@ struct ContentView: View {
 
     /// Every series with a reading position, most recent first, so the last
     /// thing read is one tap away without going through the library.
+    ///
+    /// The chapters the last library update found sit above that history, so the
+    /// count an update reports can be looked at rather than only seen.
     private var historyView: some View {
-        Group {
-            if history.isEmpty {
-                ContentUnavailableView("No Reading History", systemImage: HomeTab.history.icon,
-                                       description: Text("Series you read appear here, most recent first."))
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(history) { entry in
-                            Button { resume(entry) } label: {
-                                historyRow(entry)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(resuming)
-                            Divider().padding(.leading, 76)
-                        }
-                    }
-                    .padding(.vertical, 4)
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                if !updater.newChapters.isEmpty {
+                    updatedChapters
                 }
-                .scrollIndicators(.never)
+                if history.isEmpty {
+                    ContentUnavailableView("No Reading History", systemImage: HomeTab.history.icon,
+                                           description: Text("Series you read appear here, most recent first."))
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 30)
+                } else {
+                    if !updater.newChapters.isEmpty {
+                        Text("Reading history")
+                            .font(.headline)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 18)
+                            .padding(.bottom, 2)
+                    }
+                    ForEach(history) { entry in
+                        Button { resume(entry) } label: {
+                            historyRow(entry)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(resuming)
+                        Divider().padding(.leading, 76)
+                    }
+                }
             }
+            .padding(.vertical, 4)
         }
+        .scrollIndicators(.never)
         #if os(macOS)
         .padding(.top, 70)
         #endif
+    }
+
+    /// The chapters an update found, newest first, each opening its series.
+    private var updatedChapters: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("New chapters").font(.headline)
+                Text("\(updater.newChapters.count)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 6)
+            .padding(.bottom, 2)
+
+            ForEach(updater.newChapters) { item in
+                Button {
+                    openFoundChapter(item)
+                } label: {
+                    foundChapterRow(item)
+                }
+                .buttonStyle(.plain)
+                Divider().padding(.leading, 76)
+            }
+        }
+    }
+
+    private func foundChapterRow(_ item: NewChapter) -> some View {
+        HStack(spacing: 12) {
+            CachedCover(url: item.manga.thumbnailURL.flatMap { URL(string: $0) })
+                .frame(width: 48, height: 68)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.manga.title)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                Text(item.chapter.name.isEmpty ? "New chapter" : item.chapter.name)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Text(name(of: item.sourceID))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Text("New")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.tint)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(.tint.opacity(0.15), in: Capsule())
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Opens the series")
+    }
+
+    /// Opens the series a found chapter belongs to; its chapter list is where
+    /// the new release can be started.
+    private func openFoundChapter(_ item: NewChapter) {
+        seriesSourceID = item.sourceID
+        series = item.manga
     }
 
     private func historyRow(_ entry: ReadingProgress) -> some View {
@@ -1675,6 +1892,9 @@ struct ContentView: View {
                         await SourceCache.shared.store(listing, for: "popular:\(sourceID)")
                     }
                 }
+                // The source answered, so a later refusal may be a fresh
+                // challenge rather than the one already tried.
+                probedSiteChecks.remove(sourceID)
             } catch {
                 guard token == request else { return }
                 failure = error.localizedDescription
@@ -1903,6 +2123,9 @@ struct CoverCard: View, Equatable {
     var hero: Namespace.ID? = nil
     /// The title's place in a ranked shelf, marked the way the site marks it.
     var rank: Int? = nil
+    /// The name to show instead of `manga.title`, for a shelf that can show
+    /// another language.
+    var title: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -1913,7 +2136,7 @@ struct CoverCard: View, Equatable {
                         .strokeBorder(.white.opacity(0.08))
                 }
 
-            Text(manga.title)
+            Text(title ?? manga.title)
                 .font(.callout.weight(.medium))
                 .lineLimit(2, reservesSpace: true)
                 .multilineTextAlignment(.leading)
@@ -2007,6 +2230,16 @@ private struct DiscoverView: View {
     @State private var comickSections: [MangaSection] = []
     @State private var comickWindows: [String] = []
     @AppStorage("comickWindow") private var windowIndex = 0
+    /// Show Comick's English name where it lists one, instead of the name the
+    /// site shows.
+    @AppStorage("comickEnglishTitles") private var englishTitles = false
+    /// Comick's feeds carry one title and no alternate names, so a card's
+    /// English name and alternates are asked for only when they are wanted,
+    /// one request at a time, and kept for later visits.
+    @State private var comickExtras: [String: Manga] = [:]
+    @State private var enrichQueue: [Manga] = []
+    @State private var enrichRequested: Set<String> = []
+    @State private var enriching = false
     @State private var comickError: String?
     @State private var comickLoading = false
     @State private var comickLoaded = false
@@ -2145,6 +2378,71 @@ private struct DiscoverView: View {
     /// The catalog-only source whose feeds fill the Discover shelves.
     private var comick: SourceRow? { sources.first { $0.name == "Comick" } }
 
+    /// The name a Comick card shows: its English one when the reader asked for
+    /// English and the source listed a different one.
+    private func title(of manga: Manga) -> String {
+        guard englishTitles, let english = comickExtras[manga.url]?.englishTitle, !english.isEmpty else {
+            return manga.title
+        }
+        return english
+    }
+
+    /// Every name the tapped series is known by, so the lookup and turbo mode
+    /// can match a source that files it under a different one.
+    private func names(for manga: Manga, shown: String) -> [String] {
+        let extra = comickExtras[manga.url]?.altTitles ?? []
+        var names: [String] = []
+        var seen: Set<String> = []
+        for name in [shown, manga.title] + extra + manga.altTitles
+        where !name.isEmpty && seen.insert(name.lowercased()).inserted {
+            names.append(name)
+        }
+        return names
+    }
+
+    /// Looks the card up in Comick's own search, the one reply that carries a
+    /// series' alternate titles and English name, and keeps the answer.
+    private func loadEnglishTitle(for manga: Manga) async {
+        guard englishTitles, comick != nil else { return }
+        let url = manga.url
+        if comickExtras[url] != nil { return }
+        if let stored = await SourceCache.shared.value(Manga.self, for: "comick:manga:\(url)") {
+            comickExtras[url] = stored
+            return
+        }
+        guard enrichRequested.insert(url).inserted else { return }
+        enrichQueue.append(manga)
+        await drainEnrichQueue()
+    }
+
+    /// One Comick request at a time, so a shelf of cards stays polite.
+    private func drainEnrichQueue() async {
+        guard !enriching else { return }
+        enriching = true
+        defer { enriching = false }
+        while !enrichQueue.isEmpty {
+            let manga = enrichQueue.removeFirst()
+            let url = manga.url
+            guard englishTitles, comickExtras[url] == nil, let id = comick?.id else {
+                // Left for the next time the option is turned on.
+                if !englishTitles { enrichRequested.remove(url) }
+                continue
+            }
+            let results = (try? await Task.detached(priority: .utility) {
+                try Core.search(sourceID: id, query: manga.title)
+            }.value) ?? []
+            let match = results.first { $0.url == url }
+                ?? results.first { normalizedTitle($0.title) == normalizedTitle(manga.title) }
+            guard let match else {
+                // A failed reply can be tried again the next time the card shows.
+                enrichRequested.remove(url)
+                continue
+            }
+            await SourceCache.shared.store(match, for: "comick:manga:\(url)")
+            comickExtras[url] = match
+        }
+    }
+
     /// Every source that can serve chapters, with the preferred source first
     /// so its closest match still wins a tie.
     private var readableSources: [SourceRow] {
@@ -2215,9 +2513,15 @@ private struct DiscoverView: View {
             HStack(alignment: .firstTextBaseline) {
                 Text("Comick").font(.title3.bold())
                 Spacer(minLength: 12)
-                Text(turboMode ? "Turbo on" : "Tap a title to find reading sources")
-                    .font(.caption).foregroundStyle(.secondary)
+                Toggle("English titles", isOn: $englishTitles)
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .font(.caption)
+                    .help("Show Comick's English name where it lists one")
+                    .accessibilityLabel("Show English titles on Comick")
             }
+            Text(turboMode ? "Turbo on" : "Tap a title to find reading sources")
+                .font(.caption).foregroundStyle(.secondary)
             if comickWindows.count > 1 {
                 WindowChips(windows: comickWindows, selection: windowIndex) { index in
                     guard index != windowIndex else { return }
@@ -2242,14 +2546,16 @@ private struct DiscoverView: View {
                         ScrollView(.horizontal) {
                             LazyHStack(alignment: .top, spacing: 2) {
                                 ForEach(Array(section.mangas.enumerated()), id: \.element.id) { index, manga in
+                                    let shown = title(of: manga)
                                     Button {
-                                        lookUp(Lookup(title: manga.title, altTitles: manga.altTitles, comickURL: URL(string: manga.url)))
+                                        lookUp(Lookup(title: shown, altTitles: names(for: manga, shown: shown), comickURL: URL(string: manga.url)))
                                     } label: {
-                                        CoverCard(manga: manga, rank: shelfRank(section, at: index))
+                                        CoverCard(manga: manga, rank: shelfRank(section, at: index), title: shown)
                                             .equatable()
                                             .frame(width: 148)
                                     }
                                     .buttonStyle(CardButtonStyle())
+                                    .task(id: "\(manga.url)|\(englishTitles)") { await loadEnglishTitle(for: manga) }
                                     .contextMenu {
                                         if let url = URL(string: manga.url) {
                                             Button {
@@ -2670,7 +2976,7 @@ private struct BrowserLink: Identifiable {
     var id: String { url.absoluteString }
 }
 
-private struct InAppBrowser: View {
+struct InAppBrowser: View {
     let url: URL
     /// Cookies for the site plus the WebView's own user agent, which a site's
     /// challenge pass is bound to.
@@ -2679,6 +2985,13 @@ private struct InAppBrowser: View {
     @State private var webView = WKWebView()
     @State private var canGoBack = false
     @State private var canGoForward = false
+
+    /// The private state above makes the memberwise initializer private, and
+    /// the reader opens this sheet from its own file.
+    init(url: URL, onCapture: ((String, String) -> Void)? = nil) {
+        self.url = url
+        self.onCapture = onCapture
+    }
 
     /// Hands the page's cookies and user agent to the host before closing, so a
     /// site check solved here can be reused by the source.

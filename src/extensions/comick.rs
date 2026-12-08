@@ -249,6 +249,7 @@ fn manga_from_row(row: &Value) -> Option<Manga> {
     manga.year = year(row);
     manga.demographic = demographic(row.get("demographic"));
     manga.alt_titles = alt_titles(row, &title);
+    manga.english_title = english_title(row, &title);
     Some(manga)
 }
 
@@ -321,6 +322,27 @@ fn year(row: &Value) -> Option<u16> {
         .and_then(Value::as_u64)
         .and_then(|year| u16::try_from(year).ok())
         .filter(|year| (1900..=2100).contains(year))
+}
+
+/// The series' English name from `md_titles`, when it is not already the name
+/// the site shows. A default title that is English is that name, so there is
+/// nothing to switch to and the answer is `None`.
+fn english_title(row: &Value, title: &str) -> Option<String> {
+    let is_english = |entry: &&Value| {
+        entry
+            .get("lang")
+            .and_then(Value::as_str)
+            .is_some_and(|lang| lang.starts_with("en"))
+    };
+    let titles = row.get("md_titles").and_then(Value::as_array)?;
+    let chosen = titles
+        .iter()
+        .find(|entry| {
+            is_english(entry) && entry.get("is_default").and_then(Value::as_bool) == Some(true)
+        })
+        .or_else(|| titles.iter().find(is_english))
+        .and_then(|entry| text(entry, "title"))?;
+    (!chosen.eq_ignore_ascii_case(title)).then_some(chosen)
 }
 
 /// Alternate names from `md_titles`, minus the display title and repeats.
@@ -432,6 +454,43 @@ mod tests {
         assert_eq!(manga.year, Some(2021));
         assert_eq!(manga.demographic.as_deref(), Some("Seinen"));
         assert_eq!(manga.alt_titles, ["Only I Level Up", "Solo Leveling"]);
+        assert_eq!(manga.english_title.as_deref(), Some("Solo Leveling"));
+    }
+
+    #[test]
+    fn the_english_title_is_offered_only_when_it_differs() {
+        assert_eq!(
+            english_title(
+                &serde_json::json!({"title": "Romaji", "md_titles": [
+                    {"title": "The English Name", "lang": "en"}
+                ]}),
+                "Romaji"
+            )
+            .as_deref(),
+            Some("The English Name")
+        );
+        // The site already shows the English name, so there is nothing to
+        // switch to.
+        assert_eq!(
+            english_title(
+                &serde_json::json!({"title": "The English Name", "md_titles": [
+                    {"title": "The English Name", "lang": "en"},
+                    {"title": "Another Name", "lang": "en"}
+                ]}),
+                "The English Name"
+            ),
+            None
+        );
+        // No English name at all.
+        assert_eq!(
+            english_title(
+                &serde_json::json!({"title": "Romaji", "md_titles": [
+                    {"title": "ロマジ", "lang": "ja"}
+                ]}),
+                "Romaji"
+            ),
+            None
+        );
     }
 
     #[test]
