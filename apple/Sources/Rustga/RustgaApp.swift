@@ -12,6 +12,7 @@ struct RustgaApp: App {
     var body: some Scene {
         WindowGroup("rustga") {
             ContentView()
+                .tint(.pink)
         }
         #if os(macOS)
         .windowStyle(.hiddenTitleBar)

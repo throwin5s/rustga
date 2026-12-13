@@ -110,13 +110,15 @@ fn save_image(root: &Path, source: &dyn Source, url: &str) -> Result<(), String>
     result.map_err(|e| e.to_string())
 }
 
+/// Reports the current chapter's fraction of saved pages and, once it is
+/// available offline, its URL.
 pub fn download(
     root: &Path,
     source: &dyn Source,
     manga: &Manga,
     chapters: &[Chapter],
     cancel: &AtomicBool,
-    progress: impl Fn(Option<&str>, String),
+    progress: impl Fn(Option<&str>, String, Option<f64>),
 ) -> Result<(), String> {
     let id = source.info().id;
     let path = library_path(root, id, &manga.url);
@@ -145,22 +147,27 @@ pub fn download(
         if pages.is_empty() {
             return Err(format!("{} has no pages", chapter.name));
         }
+        let report_pages = |completed| {
+            progress(
+                None,
+                format!(
+                    "Chapter {} / {} · {} / {} pages saved",
+                    position + 1,
+                    chapters.len(),
+                    completed,
+                    pages.len()
+                ),
+                Some(completed as f64 / pages.len() as f64),
+            );
+        };
+        report_pages(0);
         for (index, page) in pages.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Download cancelled".into());
             }
-            progress(
-                None,
-                format!(
-                    "Chapter {} / {} · page {} / {}",
-                    position + 1,
-                    chapters.len(),
-                    index + 1,
-                    pages.len()
-                ),
-            );
             save_image(root, source, page.image_url.as_deref().unwrap_or(&page.url))
                 .map_err(|e| format!("{} · page {}: {e}", chapter.name, index + 1))?;
+            report_pages(index + 1);
         }
         local::write(&manifest_path(root, id, &chapter.url), &pages).map_err(|e| e.to_string())?;
         if !saved.chapters.iter().any(|c| c.url == chapter.url) {
@@ -170,6 +177,7 @@ pub fn download(
         progress(
             Some(&chapter.url),
             format!("Downloaded {} / {} chapters", position + 1, chapters.len()),
+            (position + 1 == chapters.len()).then_some(1.0),
         );
     }
     Ok(())
@@ -329,18 +337,45 @@ mod tests {
             fs::write(path, png.get_ref()).unwrap();
         }
         let cancel = AtomicBool::new(false);
-        assert!(
-            download(&root, &source, &manga, &chapters, &cancel, |_, _| {
-                cancel.store(true, Ordering::Relaxed);
-            })
-            .is_err()
-        );
+        assert!(download(
+            &root,
+            &source,
+            &manga,
+            &chapters,
+            &cancel,
+            |_, _, fraction| {
+                if fraction == Some(0.5) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .is_err());
         assert!(pages(&root, source.info.id, &chapters[0].url)
             .unwrap()
             .is_none());
         assert!(library(&root, source.info.id).unwrap().is_empty());
         cancel.store(false, Ordering::Relaxed);
-        download(&root, &source, &manga, &chapters, &cancel, |_, _| {}).unwrap();
+        let fractions = std::cell::RefCell::new(Vec::new());
+        download(
+            &root,
+            &source,
+            &manga,
+            &chapters,
+            &cancel,
+            |url, _, fraction| {
+                fractions.borrow_mut().push((url.is_some(), fraction));
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fractions.into_inner(),
+            [
+                (false, Some(0.0)),
+                (false, Some(0.5)),
+                (false, Some(1.0)),
+                (true, Some(1.0))
+            ]
+        );
         let saved = library(&root, source.info.id).unwrap();
         assert_eq!(saved[0].manga, manga);
         assert_eq!(saved[0].chapters, chapters);
@@ -359,7 +394,7 @@ mod tests {
         );
         assert!(library(&root, 0).unwrap().is_empty());
         // A second download uses the completed manifest, with no source call.
-        download(&root, &source, &manga, &chapters, &cancel, |_, _| {}).unwrap();
+        download(&root, &source, &manga, &chapters, &cancel, |_, _, _| {}).unwrap();
         assert_eq!(source.calls.load(Ordering::Relaxed), 2);
         assert_eq!(library(&root, source.info.id).unwrap()[0].chapters.len(), 1);
         fs::remove_file(page_path(&root, "https://example.com/0.png")).unwrap();

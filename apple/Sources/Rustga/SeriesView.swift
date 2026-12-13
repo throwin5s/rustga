@@ -42,6 +42,7 @@ struct SeriesView: View {
     /// Keeps one release per chapter number; the alternative versions stay
     /// available by turning this off.
     @AppStorage("hideDuplicateReleases") private var hideDuplicates = true
+    @AppStorage("hideCombinedChapters") private var hideCombinedChapters = true
     @AppStorage("seriesCoverArtTheme") private var coverArtTheme = false
     @State private var sortAscending = false
     @State private var descriptionExpanded = false
@@ -66,16 +67,26 @@ struct SeriesView: View {
     /// Reading time lives in one store, shared with the stats screen, so this
     /// page follows a session that ends while it is open.
     @ObservedObject private var stats = ReadingStats.shared
+    /// What the last library update found, shared the way the Library's
+    /// History tab keeps it, so a found chapter can be marked on its row.
+    @ObservedObject private var updater = LibraryUpdater.shared
     @State private var run: DownloadRun?
     @State private var queuedDownloads: [Chapter] = []
     @State private var failedDownloads: [Chapter] = []
     @State private var downloadNote: String?
     @State private var downloadFailure: String?
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    /// The square actions share the read button's height, so they grow with it
+    /// when the text size does — up to a point, or the row becomes a circle.
+    @ScaledMetric(relativeTo: .headline) private var scaledActionSize: CGFloat = 42
+
+    private var actionSize: CGFloat { min(scaledActionSize, 56) }
 
     /// The chapter being saved and, once the core has started it, the job id.
     private struct DownloadRun {
         let chapterURL: String
         var job: UInt64?
+        var progress: Double?
         var cancelled = false
     }
 
@@ -117,6 +128,15 @@ struct SeriesView: View {
 
     private var isSaved: Bool { library.isSaved(sourceID: sourceID, manga: manga) }
 
+    /// Reading keys the last update run found in this series. Numbered
+    /// releases share a key, so the row that is shown carries the marker
+    /// whichever group it came from, and a series never scanned has none.
+    private var newChapterKeys: Set<String> {
+        Set(updater.newChapters
+            .filter { $0.seriesID == bookmark.id }
+            .map(\.chapter.readingKey))
+    }
+
     /// Saves the series as the page shows it — with the author, description and
     /// status its details brought — not the thinner listing it was opened from.
     private func toggleBookmark() {
@@ -133,8 +153,12 @@ struct SeriesView: View {
             .sorted(by: chapterOrder)
     }
 
+    private var releases: [Chapter] {
+        hideCombinedChapters ? chapters.filter { !$0.isCombinedRelease } : chapters
+    }
+
     private var chapterListCandidates: [Chapter] {
-        chapters.filter { chapter in
+        releases.filter { chapter in
             (!downloadedOnly || savedChapters.contains(chapter.url)) &&
                 (scanlatorFilter.isEmpty || scanlatorFilter.contains(scanlatorName(chapter) ?? ""))
         }
@@ -148,7 +172,7 @@ struct SeriesView: View {
     private var nextUnreadDownload: Chapter? {
         guard loadedSavedChapters else { return nil }
         let savedKeys = Set(chapters.lazy.filter { savedChapters.contains($0.url) }.map(\.readingKey))
-        let oldestFirst = Array(Self.newestFirst(Self.preferredReleases(chapters, preferring: effectivePreference)).reversed())
+        let oldestFirst = Array(Self.newestFirst(Self.preferredReleases(releases, preferring: effectivePreference)).reversed())
         let start = progress.flatMap { current in
             oldestFirst.firstIndex { $0.readingKey == current.chapter.readingKey }
         } ?? oldestFirst.startIndex
@@ -183,11 +207,9 @@ struct SeriesView: View {
     private var alternates: [Float: [Chapter]] {
         guard hideDuplicates else { return [:] }
         var groups: [Float: [Chapter]] = [:]
-        for chapter in chapters {
+        for chapter in chapterListCandidates {
             guard let number = chapter.number else { continue }
-            if downloadedOnly && !savedChapters.contains(chapter.url) { continue }
             if unreadOnly && hasRead(chapter) { continue }
-            if !scanlatorFilter.isEmpty, !scanlatorFilter.contains(scanlatorName(chapter) ?? "") { continue }
             groups[number, default: []].append(chapter)
         }
         var extras: [Float: [Chapter]] = [:]
@@ -207,8 +229,8 @@ struct SeriesView: View {
     private var readingChapters: [Chapter] {
         let deduplicated = hideDuplicates || effectivePreference != nil
         return Self.newestFirst(deduplicated
-            ? Self.preferredReleases(chapters, preferring: effectivePreference)
-            : chapters)
+            ? Self.preferredReleases(releases, preferring: effectivePreference)
+            : releases)
     }
 
     private func continueReading(_ progress: ReadingProgress) {
@@ -331,6 +353,7 @@ struct SeriesView: View {
             }
             if !failedDownloads.isEmpty {
                 Button("Retry failed", action: retryDownloads)
+                    .buttonStyle(.glass)
                     .disabled(run != nil)
             }
 
@@ -344,8 +367,12 @@ struct SeriesView: View {
 
             seriesMenu
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, Layout.edge)
+        #if os(iOS)
+        .padding(.vertical, 6)
+        #else
         .padding(.vertical, 11)
+        #endif
         .background(.bar)
         .overlay(alignment: .bottom) {
             Divider().opacity(0.4)
@@ -400,6 +427,7 @@ struct SeriesView: View {
                 .font(.body.weight(.semibold))
         }
         .buttonStyle(.glass)
+        .menuStyle(.button)
         .menuIndicator(.hidden)
         .accessibilityLabel("Series options")
         .help("Series options")
@@ -444,63 +472,73 @@ struct SeriesView: View {
 
     private var desktopSummary: some View {
         VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .bottom, spacing: 22) {
-                summaryCover
+            summaryDetails(alignment: .center, spacing: 12)
 
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(shown.title)
-                        .font(.system(size: 28, weight: .bold))
-                        .lineLimit(titleExpanded ? nil : 3)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            withAnimation(.easeInOut(duration: 0.2)) { titleExpanded.toggle() }
-                        }
-                        .help(titleExpanded ? "Show less of the title" : "Show the whole title")
-                        .accessibilityHint(titleExpanded ? "Tap to shorten the title" : "Tap to show the whole title")
-
-                    if let sourceName {
-                        Label(sourceName, systemImage: "square.grid.2x2")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-
-                    if let altTitlesLine {
-                        Text(altTitlesLine)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    metadata
-                    seriesActions
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            if let description = shown.description, !description.isEmpty {
-                about(description)
-            }
-
-            tags
-            readingAction
-            readProgressLine
+            summaryTail
         }
-        .padding(.horizontal, 26)
-        .padding(.top, 26)
-        .padding(.bottom, 22)
+        .padding([.horizontal, .bottom], Layout.edge)
+        .padding(.top, summaryTopPadding)
+    }
+
+    private var summaryTopPadding: CGFloat {
+        #if os(iOS)
+        8
+        #else
+        Layout.edge
+        #endif
+    }
+
+    private func summaryDetails(alignment: VerticalAlignment, spacing: CGFloat) -> some View {
+        Group {
+            // A very large text size leaves no room for a title beside the
+            // cover, so the cover moves above it instead of squeezing it.
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 14) {
+                    summaryCover
+                    summaryTitles
+                }
+            } else {
+                HStack(alignment: alignment, spacing: spacing) {
+                    summaryCover
+                    summaryTitles
+                }
+            }
+        }
+    }
+
+    private var summaryTitles: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(shown.title)
+                .font(.title2.weight(.semibold))
+                .lineLimit(titleExpanded ? nil : 3)
+                .fixedSize(horizontal: false, vertical: true)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.2)) { titleExpanded.toggle() }
+                }
+                .help(titleExpanded ? "Show less of the title" : "Show the whole title")
+                .accessibilityHint(titleExpanded ? "Tap to shorten the title" : "Tap to show the whole title")
+
+            if let altTitlesLine {
+                Text(altTitlesLine)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            summaryMeta(centered: false)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var mobileSummary: some View {
         VStack(spacing: 16) {
             summaryCover
-                .padding(.top, 2)
 
             VStack(spacing: 10) {
                 Text(shown.title)
-                    .font(.title2.bold())
+                    .font(.title3.bold())
                     .multilineTextAlignment(.center)
                     .lineLimit(titleExpanded ? nil : 4)
                     .fixedSize(horizontal: false, vertical: true)
@@ -510,41 +548,45 @@ struct SeriesView: View {
                     }
                     .accessibilityHint(titleExpanded ? "Tap to shorten the title" : "Tap to show the whole title")
 
-                if let sourceName {
-                    Label(sourceName, systemImage: "square.grid.2x2")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-
                 if let altTitlesLine {
                     Text(altTitlesLine)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                        .lineLimit(2)
+                        .lineLimit(1)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                mobileMetadata
-                seriesActions
+                summaryMeta(centered: true)
             }
             .frame(maxWidth: .infinity)
 
-            if let description = shown.description, !description.isEmpty {
-                about(description)
-            }
-
-            VStack(spacing: 10) {
-                tags
-                readingAction
-                readProgressLine
-            }
+            summaryTail
         }
         .frame(maxWidth: .infinity)
-        .padding(.horizontal, 22)
-        .padding(.top, 20)
-        .padding(.bottom, 20)
+        .padding([.horizontal, .bottom], Layout.edge)
+        .padding(.top, summaryTopPadding)
+    }
+
+    /// The read button and the two square actions share one row, so the control
+    /// that matters most takes the room left over and the pair sits level with
+    /// it instead of floating beside the title.
+    private var summaryActions: some View {
+        Group {
+            // At accessibility sizes the squares would be pushed off the
+            // screen, so the read button takes its own line.
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 8) {
+                    readingAction
+                    seriesActions
+                }
+            } else {
+                HStack(spacing: 8) {
+                    readingAction
+                    seriesActions
+                }
+            }
+        }
     }
 
     /// The buttons Aidoku puts under the title: the library bookmark, which is
@@ -560,11 +602,11 @@ struct SeriesView: View {
             } label: {
                 Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
                     .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 40, height: 32)
+                    .frame(width: actionSize, height: actionSize)
                     .foregroundStyle(isSaved ? Color.white : Color.accentColor)
-                    .background(
-                        isSaved ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color.secondary.opacity(0.18)),
-                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .glassEffect(
+                        isSaved ? .regular.tint(.accentColor).interactive() : .regular.interactive(),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                     )
             }
             .buttonStyle(.plain)
@@ -584,12 +626,9 @@ struct SeriesView: View {
             Button(action: onTrack) {
                 Image(systemName: "clock.arrow.2.circlepath")
                     .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 40, height: 32)
+                    .frame(width: actionSize, height: actionSize)
                     .foregroundStyle(Color.accentColor)
-                    .background(
-                        Color.secondary.opacity(0.18),
-                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    )
+                    .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Track Series")
@@ -598,35 +637,69 @@ struct SeriesView: View {
             if refreshing {
                 ProgressView()
                     .controlSize(.small)
-                    .frame(width: 32, height: 32)
+                    .frame(width: actionSize, height: actionSize)
                     .accessibilityLabel("Refreshing series")
             }
         }
     }
 
-    private var mobileMetadata: some View {
-        VStack(spacing: 6) {
-            if !shown.status.isEmpty && shown.status != "Unknown" {
-                statusBadge
-            }
+    /// What sits under the cover row on both themes: the read button and its
+    /// squares, the reading line, the description and the tags. Kept in one
+    /// place so the two themes cannot disagree about their order.
+    @ViewBuilder
+    private var summaryTail: some View {
+        summaryActions
+        readProgressLine
+        if let description = shown.description, !description.isEmpty {
+            about(description)
+        }
+        tags
+    }
 
-            if let detailLine {
-                Text(detailLine)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .lineLimit(3)
+    /// One quiet line of facts under the title: a tinted dot for the release
+    /// status, then the year, the demographic and the source. The byline sits
+    /// under it in a smaller size, so the two themes stay level.
+    private func summaryMeta(centered: Bool) -> some View {
+        VStack(alignment: centered ? .center : .leading, spacing: 4) {
+            if let metaText {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    if showsStatus {
+                        // A symbol, not a fixed circle, so the dot follows the
+                        // text size and its baseline.
+                        Image(systemName: "circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(statusTint)
+                    }
+                    Text(metaText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(centered ? .center : .leading)
+                        .lineLimit(3)
+                }
             }
 
             if let byline {
                 Text(byline)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
+                    .multilineTextAlignment(centered ? .center : .leading)
+                    .lineLimit(3)
             }
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
+    }
+
+    private var showsStatus: Bool {
+        !shown.status.isEmpty && shown.status != "Unknown"
+    }
+
+    private var metaText: String? {
+        var parts: [String] = []
+        if showsStatus { parts.append(shown.status) }
+        if let years { parts.append(years) }
+        if let demographic = shown.demographic, !demographic.isEmpty { parts.append(demographic) }
+        if let sourceName, !sourceName.isEmpty { parts.append(sourceName) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     @ViewBuilder
@@ -647,9 +720,9 @@ struct SeriesView: View {
     private var coverArt: some View {
         CachedCover(url: shown.thumbnailURL.flatMap { URL(string: $0) })
             .frame(width: coverWidth, height: coverHeight)
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
                     .strokeBorder(.white.opacity(0.12))
             }
             .shadow(color: .black.opacity(coverArtTheme ? 0.35 : 0), radius: 18, y: 8)
@@ -657,9 +730,9 @@ struct SeriesView: View {
 
     private var coverWidth: CGFloat {
         #if os(macOS)
-        160
+        114
         #else
-        coverArtTheme ? 150 : 100
+        coverArtTheme ? 200 : 114
         #endif
     }
 
@@ -673,54 +746,8 @@ struct SeriesView: View {
         return titles.prefix(3).joined(separator: " · ")
     }
 
-    private var metadata: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                if !shown.status.isEmpty && shown.status != "Unknown" {
-                    statusBadge
-                }
-
-                if let detailLine {
-                    Text(detailLine)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-            }
-
-            if let byline {
-                Text(byline)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-        }
-    }
-
-    /// Plain keeps a solid, compact pill so it reads as a plain-theme label;
-    /// Cover Art keeps the softer translucent badge over the backdrop.
-    private var statusBadge: some View {
-        Text(shown.status)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(plainBadge ? Color.white : statusTint)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(plainBadge ? AnyShapeStyle(statusTint) : AnyShapeStyle(statusTint.opacity(0.14)), in: Capsule())
-            .overlay {
-                if !plainBadge {
-                    Capsule().strokeBorder(statusTint.opacity(0.25))
-                }
-            }
-    }
-
-    private var plainBadge: Bool {
-        #if os(iOS)
-        !coverArtTheme
-        #else
-        false
-        #endif
-    }
-
+    /// Only the dot carries the status colour, so the label reads as a fact
+    /// instead of a tag competing with the tags below it.
     private var statusTint: Color {
         switch shown.status.lowercased() {
         case "ongoing", "releasing":
@@ -734,13 +761,6 @@ struct SeriesView: View {
         default:
             return .secondary
         }
-    }
-
-    private var detailLine: String? {
-        var parts: [String] = []
-        if let years { parts.append(years) }
-        if let demographic = shown.demographic, !demographic.isEmpty { parts.append(demographic) }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private var byline: String? {
@@ -760,7 +780,7 @@ struct SeriesView: View {
         return "\(start)"
     }
 
-    /// The full-width read button Aidoku puts under the description.
+    /// The wide read button, level with the bookmark and track squares.
     @ViewBuilder
     private var readingAction: some View {
         let reading = readingChapters
@@ -774,13 +794,13 @@ struct SeriesView: View {
             }
         } label: {
             Text(readButtonTitle)
-                .font(.system(size: 14, weight: .medium))
-                .frame(maxWidth: .infinity)
-                .padding(11)
-                .foregroundStyle(.white)
-                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .font(.headline)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .frame(maxWidth: .infinity, minHeight: actionSize)
+                .padding(.horizontal, 8)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.glassProminent)
         .disabled(reading.isEmpty)
         .accessibilityLabel(readButtonTitle)
     }
@@ -795,24 +815,19 @@ struct SeriesView: View {
     private var tags: some View {
         let names = shown.genreTags.isEmpty ? manga.genreTags : shown.genreTags
         if !names.isEmpty {
-            VStack(alignment: .leading, spacing: 7) {
-                Text("Tags")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .accessibilityAddTraits(.isHeader)
-                ScrollView(.horizontal) {
-                    HStack(spacing: 6) {
-                        ForEach(names, id: \.self) { name in
-                            Text(name)
-                                .font(.caption)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(.quaternary, in: Capsule())
-                        }
+            ScrollView(.horizontal) {
+                HStack(spacing: 6) {
+                    ForEach(names, id: \.self) { name in
+                        Text(name)
+                            .font(.caption)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(.quaternary, in: Capsule())
                     }
                 }
-                .scrollIndicators(.hidden)
             }
+            .scrollIndicators(.hidden)
+            .accessibilityLabel("Tags")
         }
     }
 
@@ -875,7 +890,7 @@ struct SeriesView: View {
                     chapterMenu(jumpToLastRead: lastReadID == nil ? nil : jumpToLastRead)
                 }
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, Layout.edge)
             .padding(.bottom, 6)
 
             if loading && chapters.isEmpty {
@@ -889,7 +904,7 @@ struct SeriesView: View {
                         .multilineTextAlignment(.center)
                     if message.contains("browser check") {
                         Button("Open site check") { onSiteCheck() }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.glassProminent)
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -920,12 +935,14 @@ struct SeriesView: View {
             ? Self.preferredReleases(candidates, preferring: effectivePreference)
             : candidates)
         let extras = alternates
+        let newKeys = newChapterKeys
         return LazyVStack(spacing: 0) {
             ForEach(visible) { chapter in
                 row(chapter, reading: reading,
                     alternates: chapter.number.flatMap { extras[$0] } ?? [],
                     isLastRead: chapter.id == lastReadID,
-                    isRead: hasRead(chapter))
+                    isRead: hasRead(chapter),
+                    newKeys: newKeys)
                     .id(chapter.id)
                 Divider()
                     .padding(.leading, 20)
@@ -1003,6 +1020,7 @@ struct SeriesView: View {
 
             Section("Filter") {
                 Toggle("One release per chapter", isOn: $hideDuplicates)
+                Toggle("Hide multi-chapter releases", isOn: $hideCombinedChapters)
                 Toggle("Unread only", isOn: $unreadOnly)
                 Toggle("Downloaded only", isOn: $downloadedOnly)
 
@@ -1030,10 +1048,9 @@ struct SeriesView: View {
                 .frame(width: 32, height: 32)
                 .contentShape(Rectangle())
         }
-        #if os(macOS)
-        .menuStyle(.borderlessButton)
+        .buttonStyle(.glass)
+        .menuStyle(.button)
         .menuIndicator(.hidden)
-        #endif
         .foregroundStyle(.tint)
         .help("Chapter actions, releases, sorting, and filters")
         .accessibilityLabel("Chapter options")
@@ -1122,7 +1139,7 @@ struct SeriesView: View {
             .disabled(selected.isEmpty)
         }
         .font(.callout)
-        .padding(.horizontal, 18)
+        .padding(.horizontal, Layout.edge)
         .padding(.vertical, 10)
         .background(.bar)
         .overlay(alignment: .top) { Divider().opacity(0.4) }
@@ -1177,7 +1194,7 @@ struct SeriesView: View {
     /// and a read chapter simply greys out. Marking by hand lives in the long
     /// press and in the selection mode, the way Aidoku does it.
     private func row(_ chapter: Chapter, reading: [Chapter], alternates: [Chapter], isLastRead: Bool,
-                     isRead: Bool) -> some View {
+                     isRead: Bool, newKeys: Set<String>) -> some View {
         HStack(spacing: 10) {
             if selecting {
                 Image(systemName: selected.contains(chapter.id) ? "checkmark.circle.fill" : "circle")
@@ -1204,6 +1221,14 @@ struct SeriesView: View {
                             .foregroundStyle(isRead ? Color.secondary : Color.primary)
                         if isLastRead {
                             Text("Last read").font(.caption.weight(.semibold)).foregroundStyle(.tint)
+                        }
+                        if newKeys.contains(chapter.readingKey) {
+                            Text("New")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tint)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(.tint.opacity(0.15), in: Capsule())
                         }
                     }
 
@@ -1234,8 +1259,9 @@ struct SeriesView: View {
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
-                        .background(Color.primary.opacity(0.06), in: Capsule())
                 }
+                .buttonStyle(.glass)
+                .menuStyle(.button)
                 .menuIndicator(.hidden)
                 .tint(.secondary)
                 .fixedSize()
@@ -1247,7 +1273,7 @@ struct SeriesView: View {
                 downloadControl(chapter)
             }
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, Layout.edge)
         .padding(.vertical, 8)
         .background(isLastRead ? Color.accentColor.opacity(0.10) : .clear)
         // Marking and downloading without opening the chapter, for a long press
@@ -1275,7 +1301,7 @@ struct SeriesView: View {
     /// under the reading button.
     @ViewBuilder
     private var readProgressLine: some View {
-        let list = hideDuplicates ? Self.preferredReleases(chapters, preferring: effectivePreference) : chapters
+        let list = hideDuplicates ? Self.preferredReleases(releases, preferring: effectivePreference) : releases
         let read = list.filter { hasRead($0) }.count
         let seconds = stats.lifetime(of: bookmark.id)
         let line = Self.readProgressLine(seconds: seconds, read: read, total: list.count)
@@ -1360,23 +1386,32 @@ struct SeriesView: View {
                 .frame(width: 24)
                 .help("Saved for offline reading")
                 .accessibilityLabel("Ready offline")
-        } else if run?.chapterURL == chapter.url {
-            HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
-                    .accessibilityLabel("Downloading")
-                if let job = run?.job {
-                    Button {
-                        stopDownload(job)
-                    } label: {
-                        Image(systemName: "xmark")
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.tertiary)
-                    .help("Stop downloading this chapter")
+        } else if run?.chapterURL == chapter.url, let job = run?.job {
+            // The ring fills with the pages saved, and the centre cancels, so
+            // the row says how far a chapter is without a second message.
+            Button {
+                stopDownload(job)
+            } label: {
+                ZStack {
+                    Circle()
+                        .stroke(Color.secondary.opacity(0.25), lineWidth: 2)
+                    Circle()
+                        .trim(from: 0, to: run?.progress ?? 0)
+                        .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(.secondary)
                 }
+                .frame(width: 20, height: 20)
+                .animation(.easeOut(duration: 0.2), value: run?.progress)
+                .contentShape(Circle())
             }
+            .buttonStyle(.plain)
+            .frame(width: 24, height: 24)
+            .help("Stop downloading this chapter")
+            .accessibilityLabel("Downloading, stop")
+            .accessibilityValue(Text((run?.progress ?? 0).formatted(.percent.precision(.fractionLength(0)))))
         } else if isQueued(chapter) {
             Image(systemName: "clock")
                 .frame(width: 24)
@@ -1533,7 +1568,15 @@ struct SeriesView: View {
                 let started = try await Task.detached(priority: .utility) {
                     try Core.startDownload(sourceID: sourceID, manga: manga, chapters: [chapter])
                 }.value
-                run?.job = started
+                // The run is updated whole, not through an optional chain: a
+                // late write could otherwise land on a different download.
+                if var current = run, current.chapterURL == chapter.url {
+                    current.job = started
+                    run = current
+                } else {
+                    Core.cancelDownload(job: started)
+                    Core.releaseDownload(job: started)
+                }
                 await watch(started, chapter: chapter)
             } catch {
                 failedDownloads.append(chapter)
@@ -1551,6 +1594,13 @@ struct SeriesView: View {
             let polled = try? await Task.detached(priority: .utility) {
                 try Core.downloadStatus(job: handle)
             }.value
+            // Read the run once per poll and write it whole, so a poll that
+            // lands after this download ended cannot change a newer one.
+            guard var current = run, current.job == handle else {
+                Core.cancelDownload(job: handle)
+                Core.releaseDownload(job: handle)
+                break
+            }
             guard let status = polled else {
                 Core.cancelDownload(job: handle)
                 Core.releaseDownload(job: handle)
@@ -1560,8 +1610,15 @@ struct SeriesView: View {
                 break
             }
             downloadNote = status.error ?? status.message
-            guard !status.running else { continue }
-            if run?.cancelled == true {
+            current.progress = status.progress
+            guard !status.running else {
+                // A cancel can land while the status is being fetched, so it is
+                // kept when the run is written back.
+                if run?.cancelled == true { current.cancelled = true }
+                run = current
+                continue
+            }
+            if current.cancelled {
                 downloadNote = "Download cancelled"
             } else if let failure = status.error {
                 failedDownloads.append(chapter)

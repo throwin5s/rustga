@@ -10,6 +10,8 @@ struct DownloadsView: View {
     /// downloads never moves the Browse tab's source or fetches a grid nobody
     /// asked for.
     let onOpen: (UInt64, Manga, Chapter, [Chapter]) -> Void
+    /// The source the tab last asked for, kept so a late load can be adopted.
+    private let initialSource: UInt64
 
     @State private var sourceID: UInt64
     @State private var items: [DownloadedManga] = []
@@ -20,6 +22,7 @@ struct DownloadsView: View {
          onOpen: @escaping (UInt64, Manga, Chapter, [Chapter]) -> Void) {
         self.sources = sources
         self.onOpen = onOpen
+        self.initialSource = initialSource
         _sourceID = State(initialValue: initialSource)
     }
 
@@ -43,14 +46,24 @@ struct DownloadsView: View {
                     }
                 }
             }
-            .padding(.horizontal, 22)
-            .padding(.bottom, 22)
+            .padding([.horizontal, .bottom], Layout.edge)
         }
         .scrollIndicators(.never)
-        #if os(macOS)
-        .contentMargins(.top, 78, for: .scrollContent)
-        #endif
-        .task(id: sourceID) { load() }
+        .tabContentInsets()
+        .task(id: sourceID) {
+            // A tab built before the source list arrives starts at source 0.
+            // Adopt a real source before loading, or its saved files stay
+            // hidden behind an empty picker.
+            if sourceID == 0, let adopted = adoptedSource() {
+                sourceID = adopted
+                return
+            }
+            load()
+        }
+        // Both the Browse tab's choice and the source list can land after this
+        // tab was built, so the empty source is filled in whenever either does.
+        .onChange(of: initialSource) { _, _ in adoptSourceIfNeeded() }
+        .onChange(of: sources.map(\.id)) { _, _ in adoptSourceIfNeeded() }
     }
 
     /// The source whose downloads are listed; changing it reloads the rows.
@@ -70,8 +83,22 @@ struct DownloadsView: View {
             .disabled(sources.isEmpty)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 4)
-        .padding(.top, 2)
+        // A caption above the cards: it steps in by the card's own padding, so
+        // it lines up with the inner edge of the cards below, where the
+        // chapter chips start.
+        .padding(.horizontal, Layout.cardPadding)
+    }
+
+    /// The source the tab must start on: the one Browse asked for, or the
+    /// first real source when that choice has not arrived yet.
+    private func adoptedSource() -> UInt64? {
+        if initialSource != 0 { return initialSource }
+        return sources.first { !$0.browseOnly }?.id ?? sources.first?.id
+    }
+
+    private func adoptSourceIfNeeded() {
+        guard sourceID == 0, let adopted = adoptedSource() else { return }
+        sourceID = adopted
     }
 
     /// The picked source's name, for the summary line.
@@ -102,11 +129,10 @@ struct DownloadsView: View {
                 .foregroundStyle(.secondary)
             Spacer()
             Button("Refresh") { load() }
-                .buttonStyle(.plain)
+                .buttonStyle(.glass)
                 .font(.caption)
-                .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 4)
+        .padding(.horizontal, Layout.cardPadding)
         .padding(.bottom, 2)
     }
 
@@ -175,9 +201,9 @@ struct DownloadsView: View {
             }
             .scrollIndicators(.never)
         }
-        .padding(12)
+        .padding(Layout.cardPadding)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+        .cardSurface()
     }
 
     /// Saved chapters are appended as they are downloaded; the reader needs

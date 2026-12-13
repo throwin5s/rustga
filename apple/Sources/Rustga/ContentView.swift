@@ -122,14 +122,18 @@ private enum HomeTab: String, CaseIterable, Identifiable {
 
 #if !os(iOS)
 /// The tab switch with a Liquid Glass selection pill: it slides between tabs,
-/// follows a press-drag, and lifts the tab under the pointer. The iPhone uses
-/// the native tab bar instead, so this is not compiled there.
+/// follows a press-drag, and lifts the tab under the pointer. A search button
+/// sits at its end, after the last tab. The iPhone uses the native tab bar
+/// instead, so this is not compiled there.
 private struct TabBar: View {
     @Binding var selection: HomeTab
     let discoverIcon: String
+    /// Opens the search, wherever the switch currently points.
+    let onSearch: () -> Void
 
     @Namespace private var pill
     @State private var hovered: HomeTab?
+    @State private var searchHovered = false
     @State private var frames: [HomeTab: CGRect] = [:]
     @GestureState private var dragging = false
 
@@ -139,12 +143,14 @@ private struct TabBar: View {
                 ForEach(HomeTab.allCases) { item in
                     button(item)
                 }
+                searchButton
             }
             .padding(4)
             .glassEffect(.regular.interactive(), in: Capsule())
             .simultaneousGesture(drag)
             .animation(.smooth(duration: 0.24), value: selection)
             .animation(.easeOut(duration: 0.12), value: hovered)
+            .animation(.easeOut(duration: 0.12), value: searchHovered)
             .animation(.easeOut(duration: 0.12), value: dragging)
         }
         .shadow(color: .black.opacity(0.3), radius: 14, y: 8)
@@ -156,9 +162,8 @@ private struct TabBar: View {
         } label: {
             Label(item.rawValue, systemImage: item == .discover ? discoverIcon : item.icon)
                 .font(.callout)
-                // The search bar beside the switch can ask for room, and a
-                // label that gives it up breaks mid-word; the switch keeps its
-                // own size instead.
+                // The switch keeps its own size; a label that gave up room
+                // would break mid-word.
                 .lineLimit(1)
                 .fixedSize()
                 .foregroundStyle(selection == item ? Color.primary : Color.secondary)
@@ -177,7 +182,8 @@ private struct TabBar: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frames[item] = $0 }
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frames[item] = $0 }
+                .accessibilityAddTraits(selection == item ? .isSelected : [])
         .onContinuousHover { phase in
             switch phase {
             case .active:
@@ -186,6 +192,37 @@ private struct TabBar: View {
                 if hovered == item {
                     hovered = nil
                 }
+            }
+        }
+    }
+
+    /// The switch's search button: not a tab, so it never takes the selection
+    /// pill; it asks the owner to open the search instead.
+    private var searchButton: some View {
+        Button(action: onSearch) {
+            Image(systemName: "magnifyingglass")
+                .font(.callout)
+                .foregroundStyle(Color.secondary)
+                .scaleEffect(searchHovered ? 1.06 : 1)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5)
+                .background {
+                    if searchHovered {
+                        Capsule().fill(Color.primary.opacity(0.06))
+                    }
+                }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .keyboardShortcut("f", modifiers: .command)
+        .help("Search titles")
+        .accessibilityLabel("Search titles")
+        .onContinuousHover { phase in
+            switch phase {
+            case .active:
+                searchHovered = true
+            case .ended:
+                searchHovered = false
             }
         }
     }
@@ -211,8 +248,14 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var sources: [SourceRow] = []
     @State private var selection: UInt64 = 0
-    @State private var tab: HomeTab = .browse
+    @State private var tab: HomeTab = .library
+    @State private var libraryQuery = ""
     @State private var query = ""
+    /// Whether the Browse tab's search is showing its field or only its magnifier.
+    @State private var searchExpanded = false
+    /// The field is focused while the bar is open, so a tap on the pill's
+    /// magnifier drops the keyboard with the bar.
+    @FocusState private var searchFocused: Bool
     @State private var results: [Manga] = []
     @State private var sections: [MangaSection] = []
     /// The ranked windows the selected source reads its shelves over, as its
@@ -314,8 +357,8 @@ struct ContentView: View {
     /// list, so a tab cannot appear in one without the other.
     private var tabSettings: [(tab: HomeTab, isOn: Binding<Bool>)] {
         [
-            (.browse, $showBrowseTab),
             (.library, $showLibraryTab),
+            (.browse, $showBrowseTab),
             (.history, $showHistoryTab),
             (.downloads, $showDownloadsTab),
             (.discover, $showDiscoverTab),
@@ -379,7 +422,10 @@ struct ContentView: View {
             Group {
                 if let moreSelection {
                     tabContent(moreSelection)
-                        .navigationTitle(moreSelection.rawValue)
+                        // These two draw their own heading, so the bar title
+                        // would print the same word twice.
+                        .navigationTitle(moreSelection == .discover || moreSelection == .settings
+                                         ? "" : moreSelection.rawValue)
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar {
                             ToolbarItem(placement: .topBarLeading) {
@@ -391,16 +437,38 @@ struct ContentView: View {
                             }
                         }
                 } else {
-                    List {
-                        ForEach(moreTabs) { item in
-                            Button {
-                                moreSelection = item
-                            } label: {
-                                Label(item.rawValue, systemImage: item == .discover ? discoverIcon : item.icon)
-                                    .foregroundStyle(.primary)
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(moreTabs) { item in
+                                Button {
+                                    moreSelection = item
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: item == .discover ? discoverIcon : item.icon)
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 24)
+                                        Text(item.rawValue)
+                                            .foregroundStyle(.primary)
+                                        Spacer(minLength: 8)
+                                        Image(systemName: "chevron.right")
+                                            .font(.footnote.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .padding(.vertical, 11)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                if item != moreTabs.last {
+                                    Divider().padding(.leading, 36)
+                                }
                             }
                         }
+                        .padding(.horizontal, Layout.cardPadding)
+                        .padding(.vertical, 2)
+                        .cardSurface()
+                        .padding(.horizontal, Layout.edge)
                     }
+                    .tabContentInsets()
                     .navigationTitle("More")
                     .navigationBarTitleDisplayMode(.inline)
                 }
@@ -422,7 +490,7 @@ struct ContentView: View {
     /// that shifts while it is read does not end the feed on one overlap.
     @State private var duplicatePages = 0
 
-    private let columns = [GridItem(.adaptive(minimum: 160), spacing: 6)]
+    private let columns = [GridItem(.adaptive(minimum: 160), spacing: 12)]
 
     var body: some View {
         Group {
@@ -479,11 +547,17 @@ struct ContentView: View {
         .sheet(isPresented: $showSettings) {
             settings
                 .safeAreaInset(edge: .bottom) {
-                    Button("Done") { showSettings = false }
-                        .padding()
+                    HStack {
+                        Spacer()
+                        Button("Done") { showSettings = false }
+                            .buttonStyle(.glass)
+                    }
+                    .padding(.horizontal, Layout.edge)
+                    .padding(.vertical, 10)
+                    .background(.bar)
                 }
                 #if os(macOS)
-                .frame(width: 420, height: 460)
+                .frame(width: 460, height: 560)
                 #endif
         }
         .sheet(item: $browserLink) { link in
@@ -513,6 +587,27 @@ struct ContentView: View {
             // waiting for the library to change.
             bakaImport.autoImportIfDue(preferredSource: UInt64(discoverPreferredSource) ?? 0)
         }
+        #if DEBUG
+        // Temporary review hook, to remove when the page is signed off: a
+        // launch argument opens a series with no tap, so the layout can be
+        // checked with `simctl launch … -openSeries 1`. A theme can be varied
+        // the same way with `-seriesCoverArtTheme YES`, which the argument
+        // domain reads without changing the saved setting.
+        .task {
+            guard ProcessInfo.processInfo.arguments.contains("-openSeries") else { return }
+            try? await Task.sleep(for: .milliseconds(400))
+            for _ in 0..<50 where libraryStore.history.isEmpty && libraryStore.saved.isEmpty {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            if let entry = libraryStore.saved.first {
+                seriesSourceID = entry.sourceID
+                series = entry.manga
+            } else if let read = libraryStore.history.first {
+                seriesSourceID = read.sourceID
+                series = read.manga
+            }
+        }
+        #endif
         // Signing in to a tracker is all tracking should need: the library is
         // linked in the background, and again as it grows.
         .task(id: trackingKey) {
@@ -582,8 +677,14 @@ struct ContentView: View {
     private var settings: some View {
         ScrollView {
             settingsContent
-                .padding(24)
+                .padding([.horizontal, .bottom], Layout.edge)
+                #if os(macOS)
+                .padding(.top, Layout.edge)
+                #endif
         }
+        #if os(iOS)
+        .tabContentInsets()
+        #endif
         .sheet(isPresented: $showTrackingAccounts) {
             TrackingAccountsView(tracking: tracking, libraryStore: libraryStore,
                                  importer: bakaImport, sources: sources)
@@ -599,12 +700,14 @@ struct ContentView: View {
         }
     }
 
+    /// Every preference in one place, grouped into the same card rhythm the
+    /// rest of the app uses instead of loose switches above bare captions.
     private var settingsContent: some View {
-        VStack(spacing: 20) {
+        VStack(alignment: .leading, spacing: 18) {
             Text("Settings").font(.title2.bold())
-            Button("Tracking Accounts") { showTrackingAccounts = true }
-            Toggle("Use the internet globe for Discover", isOn: $discoverGlobeIcon)
-            VStack(alignment: .leading, spacing: 8) {
+
+            SettingsGroup("Discover") {
+                Toggle("Use the internet globe for Discover", isOn: $discoverGlobeIcon)
                 Toggle("Turbo mode", isOn: $discoverTurboMode)
                 let readable = sources.filter { !$0.browseOnly }
                 Picker("Preferred reading source", selection: Binding(
@@ -618,63 +721,46 @@ struct ContentView: View {
                 }
                 .pickerStyle(.menu)
                 .disabled(readable.isEmpty)
-                Text("Automatic uses the first reading source. Turbo skips the match list only when that source or your chosen source has one exact title match.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                settingsNote("Automatic uses the first reading source. Turbo skips the match list only when that source or your chosen source has one exact title match.")
             }
+
             #if os(iOS)
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Tab bar")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .textCase(.uppercase)
+            SettingsGroup("Tab bar") {
                 ForEach(tabSettings, id: \.tab) { item in
                     Toggle(item.tab.rawValue, isOn: item.isOn)
                 }
-                Text("Settings stays in the tab bar when four or fewer content tabs are shown, and under More when the bar is full.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                settingsNote("Settings stays in the tab bar when four or fewer content tabs are shown, and under More when the bar is full.")
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            #endif
-            #if os(iOS)
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Status bar")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .textCase(.uppercase)
+
+            SettingsGroup("Status bar") {
                 Toggle("Hide while reading", isOn: $hideStatusBarInReader)
                 Toggle("Hide everywhere in the app", isOn: $hideStatusBarInApp)
-                Text("The clock, battery and signal row at the top of the screen. Reading still counts either way.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                settingsNote("The clock, battery and signal row at the top of the screen. Reading still counts either way.")
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
             #endif
-            Picker("Series appearance", selection: $seriesCoverArtTheme) {
-                Text("Plain").tag(false)
-                Text("Cover Art").tag(true)
+
+            SettingsGroup("Reading") {
+                Picker("Series appearance", selection: $seriesCoverArtTheme) {
+                    Text("Plain").tag(false)
+                    Text("Cover Art").tag(true)
+                }
+                .pickerStyle(.menu)
             }
-            .pickerStyle(.menu)
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Library")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .textCase(.uppercase)
-                Button("Categories…") { showCategories = true }
-                Text("Shelves for the Library. Reading, Caught Up, Behind, Completed and Not Started fill themselves from your progress.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+
+            SettingsGroup("Library") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Button("Tracking Accounts") { showTrackingAccounts = true }
+                    Button("Categories…") { showCategories = true }
+                }
+                .buttonStyle(.glass)
+                settingsNote("Shelves for the Library. Reading, Caught Up, Behind, Completed and Not Started fill themselves from your progress.")
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            AISettingsSection()
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Challenge solver")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .textCase(.uppercase)
+
+            SettingsGroup("AI recommendations") {
+                AISettingsSection()
+            }
+
+            SettingsGroup("Challenge solver") {
                 TextField("http://host:8191", text: $solverEndpoint)
                 SecureField("API key, if it needs one", text: $solverKey)
                 Text(solverValid
@@ -684,23 +770,36 @@ struct ContentView: View {
                     .foregroundStyle(solverValid ? Color.secondary : Color.red)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Button("Clear reading history", role: .destructive) { showClearHistory = true }
-            Button("Clear reading stats", role: .destructive) { ReadingStats.shared.clear() }
-            Text("Reading time starts again from zero; downloaded chapters stay.")
-                .font(.caption).foregroundStyle(.secondary)
-            Button("Clear cover and page cache") {
-                CoverCache.shared.clear()
-                PageImages.shared.clear()
-                CoverPalette.shared.clear()
-                Task {
-                    await PageCache.shared.clear()
-                    await SourceCache.shared.clear()
+
+            SettingsGroup("Data") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Button("Clear reading history", role: .destructive) { showClearHistory = true }
+                    Button("Clear reading stats", role: .destructive) { ReadingStats.shared.clear() }
                 }
+                .buttonStyle(.glass)
+                settingsNote("Reading time starts again from zero; downloaded chapters stay.")
+                Button("Clear cover and page cache") {
+                    CoverCache.shared.clear()
+                    PageImages.shared.clear()
+                    CoverPalette.shared.clear()
+                    Task {
+                        await PageCache.shared.clear()
+                        await SourceCache.shared.clear()
+                    }
+                }
+                .buttonStyle(.glass)
+                settingsNote("Series details, chapter lists and listings are cleared too. Downloaded chapters are not affected.")
             }
-            Text("Series details, chapter lists and listings are cleared too. Downloaded chapters are not affected.")
-                .font(.caption).foregroundStyle(.secondary)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// The caption under a settings control.
+    private func settingsNote(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var home: some View {
@@ -728,6 +827,11 @@ struct ContentView: View {
                 } else if tab == .settings, tabs.contains(.more) {
                     self.moreSelection = .settings
                     tab = .more
+                } else if tabs.contains(.more), moreTabs.contains(tab) {
+                    // Another tab was turned back on, which moved this one
+                    // behind More. Stay on it instead of jumping away.
+                    self.moreSelection = tab
+                    tab = .more
                 } else {
                     tab = tabs.first ?? .browse
                     moreSelection = nil
@@ -751,7 +855,6 @@ struct ContentView: View {
                     library
                 } else if tab == .stats {
                     StatsView(onOpen: openFromStats)
-                        .padding(.top, 70)
                 } else if tab == .history {
                     historyView
                 } else {
@@ -760,25 +863,20 @@ struct ContentView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
-            // Top alignment keeps the tab switch at a fixed height while the
-            // search bar comes and goes.
+            // One header for every tab: the switch, which ends in its own
+            // search button, and Settings. Search itself only floats under
+            // this header while it is open, so no tab carries it at rest.
             HStack(alignment: .top, spacing: 12) {
-                TabBar(selection: $tab, discoverIcon: discoverIcon)
+                TabBar(selection: $tab, discoverIcon: discoverIcon, onSearch: activateSearch)
                 Spacer(minLength: 12)
-                if tab == .browse {
-                    searchBar
-                } else {
-                    // Settings opens from the search bar, which only Browse
-                    // shows, so every other tab needs a way in of its own.
-                    Button { showSettings = true } label: {
-                        Image(systemName: "gearshape")
-                    }
-                    .buttonStyle(.glass)
-                    .help("Settings")
-                    .accessibilityLabel("Settings")
+                Button { showSettings = true } label: {
+                    Image(systemName: "gearshape")
                 }
+                .buttonStyle(.glass)
+                .help("Settings")
+                .accessibilityLabel("Settings")
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, Layout.edge)
             .padding(.top, 14)
         }
         #endif
@@ -789,9 +887,6 @@ struct ContentView: View {
             seriesSourceID = source
             series = manga
         }
-        #if os(macOS)
-        .padding(.top, 70)
-        #endif
     }
 
     private var browse: some View {
@@ -801,7 +896,7 @@ struct ContentView: View {
                     Label("Web only · Titles open in the in-app browser", systemImage: "globe")
                         .font(.callout)
                         .foregroundStyle(.secondary)
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, Layout.edge)
                 }
                 // A search replaces the feed; this is the way back to it.
                 if let activeQuery {
@@ -818,11 +913,11 @@ struct ContentView: View {
                         .buttonStyle(.glass)
                         .help("Back to the popular titles")
                     }
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, Layout.edge)
                 }
-                if activeQuery == nil, let recent = history.first,
-                   sources.contains(where: { $0.id == recent.sourceID }) {
-                    continueReading(recent)
+                if activeQuery == nil {
+                    let recent = recentReads
+                    if !recent.isEmpty { recentlyRead(recent) }
                 }
                 // Cached rows stay on screen when a refresh fails, so the
                 // failure has to be said out loud rather than swallowed.
@@ -836,7 +931,7 @@ struct ContentView: View {
                         Button("Try Again", action: retry)
                             .font(.caption)
                     }
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, Layout.edge)
                 }
                 if busy && results.isEmpty && sections.isEmpty {
                     skeleton
@@ -861,8 +956,8 @@ struct ContentView: View {
                 .background(Color(uiColor: .systemBackground), ignoresSafeAreaEdges: .top)
                 .accessibilityHidden(true)
         }
-        .contentMargins(.top, 60, for: .scrollContent)
-        .contentMargins(.bottom, 24, for: .scrollContent)
+        .contentMargins(.top, Layout.searchTop, for: .scrollContent)
+        .contentMargins(.bottom, Layout.tabBottom, for: .scrollContent)
         .onScrollGeometryChange(for: Int.self) { geometry in
             let offset = geometry.contentOffset.y + geometry.contentInsets.top
             let maximum = max(0, geometry.contentSize.height + geometry.contentInsets.top + geometry.contentInsets.bottom - geometry.containerSize.height)
@@ -876,16 +971,28 @@ struct ContentView: View {
                 }
             }
         }
-        .overlay(alignment: .top) {
+        .overlay(alignment: .topTrailing) {
             searchBar
-                .padding(.horizontal, 12)
+                .padding(.trailing, Layout.edge)
                 .offset(y: searchVisible ? 0 : -80)
                 .opacity(searchVisible ? 1 : 0)
                 .allowsHitTesting(searchVisible)
                 .accessibilityHidden(!searchVisible)
         }
         #else
-        .contentMargins(.top, 80, for: .scrollContent)
+        .contentMargins(.top, Layout.chrome, for: .scrollContent)
+        // The Mac summons its search instead of keeping it on the page: the
+        // field floats under the header only while it is open, so Browse's
+        // first row stays free at rest.
+        .overlay(alignment: .topTrailing) {
+            if searchExpanded {
+                searchBar
+                    .padding(.top, Layout.header + 4)
+                    .padding(.trailing, Layout.edge)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .onExitCommand { foldSearch() }
+            }
+        }
         #endif
         // Reaching the last rows is the primary trigger, but a near-bottom
         // check also covers a grid whose last card has already appeared.
@@ -906,10 +1013,10 @@ struct ContentView: View {
                         open(manga)
                     } label: {
                         #if os(macOS)
-                        CoverCard(manga: manga, hero: seriesZoom)
+                        CoverCard(manga: manga, hero: seriesZoom, titleOnCover: true)
                             .equatable()
                         #else
-                        CoverCard(manga: manga)
+                        CoverCard(manga: manga, titleOnCover: true)
                             .equatable()
                             .matchedTransitionSource(id: manga.id, in: seriesZoom)
                         #endif
@@ -926,8 +1033,8 @@ struct ContentView: View {
                 moreFooter
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.bottom, 22)
+        .padding(.horizontal, Layout.cards)
+        .padding(.bottom, Layout.edge)
     }
 
     /// The end of the grid: the next page loading, its failure, or a manual
@@ -965,13 +1072,13 @@ struct ContentView: View {
                     // `.onChange(of: windowIndex)` reloads the shelves.
                     windowIndex = index
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, Layout.edge)
             }
             ForEach(sections) { section in
                 VStack(alignment: .leading, spacing: 10) {
                     Text(section.title)
                         .font(.title3.bold())
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, Layout.edge)
 
                     ScrollView(.horizontal) {
                         LazyHStack(alignment: .top, spacing: 2) {
@@ -979,21 +1086,21 @@ struct ContentView: View {
                                 Button {
                                     open(manga)
                                 } label: {
-                                    CoverCard(manga: manga, rank: shelfRank(section, at: index))
+                                    CoverCard(manga: manga, rank: shelfRank(section, at: index), titleOnCover: true)
                                         .equatable()
                                         .frame(width: 148)
                                 }
                                 .buttonStyle(CardButtonStyle())
                             }
                         }
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, Layout.cards)
                     }
                     .scrollIndicators(.never)
                 }
             }
         }
         .padding(.top, 4)
-        .padding(.bottom, 22)
+        .padding(.bottom, Layout.edge)
     }
 
     /// The page a source's check is passed on. Comix has a page of its own for
@@ -1062,8 +1169,10 @@ struct ContentView: View {
             Label(updater.running ? "Stop" : "Update",
                   systemImage: updater.running ? "stop.circle" : "arrow.triangle.2.circlepath")
                 .font(.callout)
+                .iconOnlyOnPhone()
         }
         .fixedSize()
+        .buttonStyle(.glass)
         .help("Fetch the chapter list of every saved series; it also runs on its own when due")
         .accessibilityLabel(updater.running ? "Stop updating the library" : "Update every saved series")
     }
@@ -1083,8 +1192,11 @@ struct ContentView: View {
                   ? "line.3.horizontal.decrease.circle.fill"
                   : "line.3.horizontal.decrease.circle")
                 .font(.callout)
+                .iconOnlyOnPhone()
         }
         .fixedSize()
+        .buttonStyle(.glass)
+        .menuStyle(.button)
         .help("Unread only and sort order")
         .accessibilityLabel("Library filters")
     }
@@ -1172,6 +1284,7 @@ struct ContentView: View {
             return categories.categories(of: entry.id).contains(shelf)
         }
         let visible = onShelf.filter { entry in
+            guard libraryQuery.isEmpty || entry.manga.title.localizedCaseInsensitiveContains(libraryQuery) else { return false }
             guard libraryUnread, let chapters = libraryChapters[entry.id], !chapters.isEmpty else { return true }
             let completed = byID[entry.id]?.completedChapters ?? []
             return chapters.contains { !completed.contains($0.readingKey) }
@@ -1182,26 +1295,48 @@ struct ContentView: View {
             if entries.isEmpty {
                 ContentUnavailableView("No Saved Manga", systemImage: HomeTab.library.icon,
                                        description: Text("Use the bookmark on a series page to save it here."))
+                    .padding(.top, Layout.contentTop)
             } else {
                 ScrollView {
-                    HStack(spacing: 10) {
-                        ShelfMenu(selection: $shelf) { showCategories = true }
-                        Spacer(minLength: 8)
+                    HStack(alignment: .center, spacing: 10) {
+                        Text("Library")
+                            .font(.largeTitle.bold())
+                            .accessibilityAddTraits(.isHeader)
+                        Spacer()
                         libraryUpdate
                         libraryFilter
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.top, 2)
+                    .padding(.horizontal, Layout.edge)
+                    HStack {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        TextField("Find in Library", text: $libraryQuery)
+                            .textFieldStyle(.plain)
+                        if !libraryQuery.isEmpty {
+                            Button { libraryQuery = "" } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Clear library search")
+                        }
+                    }
+                    .padding(10)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+                    .padding(.horizontal, Layout.edge)
+                    HStack(spacing: 10) {
+                        ShelfMenu(selection: $shelf) { showCategories = true }
+                        Spacer(minLength: 8)
+                    }
+                    .padding(.horizontal, Layout.edge)
                     if let note = updater.running ? "Updating \(updater.done) of \(updater.total)…" : updater.report {
                         Text(note)
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 20)
+                            .padding(.horizontal, Layout.edge)
                     }
                     if libraryUnread || libraryRecentlyUpdated {
                         Text("Based on the last loaded chapter lists. Titles without chapter data stay visible.")
                             .font(.caption).foregroundStyle(.secondary)
-                            .padding(.horizontal, 20)
+                            .padding(.horizontal, Layout.edge)
                     }
                     if ordered.isEmpty {
                         ContentUnavailableView(emptyShelfTitle, systemImage: emptyShelfIcon)
@@ -1212,7 +1347,7 @@ struct ContentView: View {
                                 seriesSourceID = entry.sourceID
                                 series = entry.manga
                             } label: {
-                                CoverCard(manga: entry.manga)
+                                CoverCard(manga: entry.manga, titleOnCover: true)
                                     .equatable()
                                     #if os(iOS)
                                     .matchedTransitionSource(id: entry.id, in: seriesZoom)
@@ -1221,18 +1356,16 @@ struct ContentView: View {
                             .buttonStyle(CardButtonStyle())
                         }
                     }
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, Layout.cards)
                     .padding(.vertical, 12)
                 }
                 .scrollIndicators(.never)
+                .tabContentInsets()
             }
         }
         .task(id: shelfListsKey) {
             await loadShelves()
         }
-        #if os(macOS)
-        .padding(.top, 70)
-        #endif
     }
 
     /// The smart shelf each saved series falls on. A series whose chapter list
@@ -1327,6 +1460,7 @@ struct ContentView: View {
     }
 
     private var emptyShelfTitle: String {
+        if !libraryQuery.isEmpty { return "No Matching Manga" }
         guard let shelf else { return libraryUnread ? "No Unread Manga" : "Nothing Here" }
         if shelf.isUncategorizedShelf { return "Every series is in a category" }
         return "Nothing on \(shelf)"
@@ -1367,32 +1501,45 @@ struct ContentView: View {
         } onBack: { onBack() }
     }
 
-    private func continueReading(_ recent: ReadingProgress) -> some View {
-        Button {
-            resume(recent)
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "book")
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Continue Reading").font(.headline)
-                    Text(recent.manga.title).lineLimit(1)
-                    Text("\(recent.chapter.name.isEmpty ? "Chapter" : recent.chapter.name) · Page \(recent.pageIndex + 1)")
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
-                Spacer()
-                if resuming { ProgressView().controlSize(.small) }
-                else { Image(systemName: "chevron.right").foregroundStyle(.secondary) }
-            }
-            .padding(14)
-            .background(.quaternary, in: RoundedRectangle(cornerRadius: 14))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(resuming)
-        .padding(.horizontal, 14)
+    private var recentReads: [ReadingProgress] {
+        // History keeps one position per source and series, newest first.
+        let availableSources = Set(sources.map(\.id))
+        return Array(history.lazy.filter { availableSources.contains($0.sourceID) }.prefix(2))
     }
 
-    /// Reopens a series where it was left, from Continue Reading or History.
+    private func recentlyRead(_ entries: [ReadingProgress]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text("Recently Read")
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                if resuming {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            .padding(.horizontal, 8)
+
+            HStack(spacing: 0) {
+                ForEach(entries) { recent in
+                    Button {
+                        resume(recent)
+                    } label: {
+                        CoverCard(manga: recent.manga, titleOnCover: true, aspectRatio: 1.5)
+                            .equatable()
+                            .frame(maxWidth: 176)
+                    }
+                    .buttonStyle(CardButtonStyle())
+                    .disabled(resuming)
+                    .accessibilityLabel(recent.manga.title)
+                    .accessibilityHint("Continues reading on page \(recent.pageIndex + 1)")
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, Layout.cards)
+    }
+
+    /// Reopens a series where it was left, from Browse or History.
     private func resume(_ recent: ReadingProgress) {
         guard !resuming else { return }
         resuming = true
@@ -1420,12 +1567,11 @@ struct ContentView: View {
                     ContentUnavailableView("No Reading History", systemImage: HomeTab.history.icon,
                                            description: Text("Series you read appear here, most recent first."))
                         .frame(maxWidth: .infinity)
-                        .padding(.top, 30)
                 } else {
                     if !updater.newChapters.isEmpty {
                         Text("Reading history")
                             .font(.headline)
-                            .padding(.horizontal, 16)
+                            .padding(.horizontal, Layout.edge)
                             .padding(.top, 18)
                             .padding(.bottom, 2)
                     }
@@ -1435,16 +1581,14 @@ struct ContentView: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(resuming)
-                        Divider().padding(.leading, 76)
+                        Divider().padding(.leading, 80)
                     }
                 }
             }
-            .padding(.vertical, 4)
+            .padding(.bottom, 4)
         }
         .scrollIndicators(.never)
-        #if os(macOS)
-        .padding(.top, 70)
-        #endif
+        .tabContentInsets()
     }
 
     /// The chapters an update found, newest first, each opening its series.
@@ -1457,8 +1601,7 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 6)
+            .padding(.horizontal, Layout.edge)
             .padding(.bottom, 2)
 
             ForEach(updater.newChapters) { item in
@@ -1468,7 +1611,7 @@ struct ContentView: View {
                     foundChapterRow(item)
                 }
                 .buttonStyle(.plain)
-                Divider().padding(.leading, 76)
+                Divider().padding(.leading, 80)
             }
         }
     }
@@ -1499,7 +1642,7 @@ struct ContentView: View {
                 .padding(.vertical, 3)
                 .background(.tint.opacity(0.15), in: Capsule())
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, Layout.edge)
         .padding(.vertical, 8)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
@@ -1536,7 +1679,7 @@ struct ContentView: View {
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.tertiary)
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, Layout.edge)
         .padding(.vertical, 8)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
@@ -1594,23 +1737,14 @@ struct ContentView: View {
     private var skeleton: some View {
         LazyVGrid(columns: columns, spacing: 10) {
             ForEach(0..<8, id: \.self) { _ in
-                VStack(alignment: .leading, spacing: 8) {
-                    Color.clear
-                        .aspectRatio(2.0 / 3.0, contentMode: .fit)
-                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(.quaternary)
-                        .frame(height: 11)
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(.quaternary)
-                        .frame(height: 11)
-                        .padding(.trailing, 36)
-                }
-                .padding(8)
-                .opacity(0.6)
+                Color.clear
+                    .aspectRatio(2.0 / 3.0, contentMode: .fit)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: Layout.radius, style: .continuous))
+                    .padding(8)
+                    .opacity(0.6)
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, Layout.cards)
     }
 
     private var emptyState: some View {
@@ -1632,7 +1766,7 @@ struct ContentView: View {
             if failure != nil {
                 if failure?.contains("browser check") == true {
                     Button("Open site check") { openSiteCheck(sourceID: selection) }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.glassProminent)
                         .padding(.top, 6)
                 }
                 Button("Try Again", action: retry)
@@ -1654,7 +1788,7 @@ struct ContentView: View {
         }
         .frame(maxWidth: 420)
         .frame(maxWidth: .infinity, minHeight: 420)
-        .padding(.horizontal, 24)
+        .padding(.horizontal, Layout.edge)
     }
 
     private var emptyTitle: String {
@@ -1676,41 +1810,100 @@ struct ContentView: View {
         sources.first { $0.id == selection }?.browseOnly ?? false
     }
 
-    private var barContent: some View {
-        HStack(spacing: 8) {
-            #if os(macOS)
-            Button { showSettings = true } label: {
-                Image(systemName: "gearshape")
+    /// The Browse tab's search, one control drawn the same way on both
+    /// platforms: a glass circle with a magnifier at rest, and the field
+    /// itself once opened. The Mac summons it from the tab switch, so the
+    /// circle only shows on the phone; the field floats at the top-trailing
+    /// corner on both, and folding it away leaves the page as it was.
+    private var searchBar: some View {
+        GlassEffectContainer(spacing: 16) {
+            if searchExpanded {
+                searchField
+                    .frame(maxWidth: 440)
+                    .glassEffect(.regular.interactive(), in: Capsule())
+            } else {
+                searchButton
+                    .glassEffect(.regular.interactive(), in: Circle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Settings")
-            #endif
+        }
+        .shadow(color: .black.opacity(0.38), radius: 18, y: 10)
+    }
 
-            Picker("Source", selection: $selection) {
-                ForEach(sources) { source in
-                    Text(source.browseOnly ? "\(source.name) · Web" : source.name).tag(source.id)
-                }
-            }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .frame(minWidth: 118, maxWidth: 178)
-            .help(sourceName)
-            .disabled(sources.isEmpty)
-
-            #if os(macOS)
-            Divider().frame(height: 18)
-            #endif
-
+    /// The search at rest: a glass circle holding only the magnifier. When a
+    /// query is filtering the grid, the results row on the page says so, so
+    /// the circle carries no words of its own.
+    private var searchButton: some View {
+        Button(action: openSearch) {
             Image(systemName: "magnifyingglass")
                 .font(.callout)
                 .foregroundStyle(.secondary)
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help("Search titles")
+        .accessibilityLabel(activeQuery.map { "Search, showing results for \($0)" } ?? "Search titles")
+    }
+
+    /// The source a search reads, as a flat menu in the field: the name and
+    /// a chevron, nothing boxed inside the capsule around it.
+    private var sourceMenu: some View {
+        Menu {
+            ForEach(sources) { source in
+                Button {
+                    selection = source.id
+                } label: {
+                    HStack {
+                        Text(source.browseOnly ? "\(source.name) · Web" : source.name)
+                        if source.id == selection {
+                            Spacer()
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(sourceName).lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2.weight(.semibold))
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: 140, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .menuIndicator(.hidden)
+        .flatMenu()
+        .disabled(sources.isEmpty)
+        .help(sourceName)
+        .accessibilityLabel("Source: \(sourceName)")
+    }
+
+    /// The open bar: a close button folds it back, then the source menu, the
+    /// field and its buttons. One drawing for both platforms.
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Button(action: foldSearch) {
+                Image(systemName: "xmark")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Close the search")
+            .accessibilityLabel("Close the search")
+
+            sourceMenu
 
             TextField("Search titles", text: $query)
                 .textFieldStyle(.plain)
                 #if os(iOS)
                 .submitLabel(.search)
                 #endif
-                .onSubmit { load(query: query) }
+                .focused($searchFocused)
+                .onSubmit(submitSearch)
 
             if !query.isEmpty && !busy {
                 Button {
@@ -1728,31 +1921,51 @@ struct ContentView: View {
                     .controlSize(.small)
             }
 
-            #if os(iOS)
-            Button { load(query: query) } label: {
+            Button(action: submitSearch) {
                 Image(systemName: "arrow.up.circle.fill")
                     .font(.title3)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Search")
-            .disabled(busy || selection == 0 || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            #else
-            Button("Search") { load(query: query) }
-                .buttonStyle(.glass)
-                .disabled(busy || selection == 0 || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            #endif
+            .disabled(!canSearch)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .frame(height: 44)
     }
 
-    private var searchBar: some View {
-        GlassEffectContainer(spacing: 16) {
-            barContent
-                .frame(maxWidth: 470)
-                .glassEffect(.regular.interactive(), in: Capsule())
+    private var canSearch: Bool {
+        !busy && selection != 0 && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// The tab switch's search button: Browse is where searches run, so it
+    /// goes there first, then opens the field, from whichever tab is showing.
+    private func activateSearch() {
+        if tab != .browse { tab = .browse }
+        openSearch()
+    }
+
+    private func openSearch() {
+        withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) {
+            searchExpanded = true
         }
-        .shadow(color: .black.opacity(0.38), radius: 18, y: 10)
+        // The field only exists once the bar has grown into it.
+        Task { @MainActor in searchFocused = true }
+    }
+
+    private func foldSearch() {
+        searchFocused = false
+        withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) {
+            searchExpanded = false
+        }
+    }
+
+    /// Submitting folds the bar: the grid below is the answer, and the
+    /// filter stays visible in the results row (in the pill, on the phone).
+    private func submitSearch() {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        foldSearch()
+        guard !term.isEmpty else { return }
+        load(query: term)
     }
 
     /// A passed check lives in WebKit's cookie store, so a launch can reuse it
@@ -2013,7 +2226,7 @@ private struct ForYouShelf: View {
                 Link("From MangaBaka", destination: MangaBaka.site)
                     .font(.caption)
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, Layout.edge)
 
             if suggestions.isEmpty && loading {
                 HStack(spacing: 8) {
@@ -2022,7 +2235,7 @@ private struct ForYouShelf: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, Layout.edge)
             } else if suggestions.isEmpty {
                 HStack(spacing: 10) {
                     Text("No recommendations yet.")
@@ -2030,7 +2243,7 @@ private struct ForYouShelf: View {
                         .foregroundStyle(.secondary)
                     Button("Try Again", action: retry).font(.caption)
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, Layout.edge)
             } else {
                 ScrollView(.horizontal) {
                     LazyHStack(alignment: .top, spacing: 2) {
@@ -2052,7 +2265,7 @@ private struct ForYouShelf: View {
                             .buttonStyle(CardButtonStyle())
                         }
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, Layout.cards)
                 }
                 .scrollIndicators(.never)
             }
@@ -2126,35 +2339,57 @@ struct CoverCard: View, Equatable {
     /// The name to show instead of `manga.title`, for a shelf that can show
     /// another language.
     var title: String? = nil
+    var titleOnCover = false
+    var aspectRatio: CGFloat = 2.0 / 3.0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             cover
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                 .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(.white.opacity(0.08))
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .strokeBorder(.primary.opacity(0.08))
                 }
 
-            Text(title ?? manga.title)
-                .font(.callout.weight(.medium))
-                .lineLimit(2, reservesSpace: true)
-                .multilineTextAlignment(.leading)
+            if !titleOnCover {
+                Text(title ?? manga.title)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(2, reservesSpace: true)
+                    .multilineTextAlignment(.leading)
 
-            Text(manga.author ?? " ")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+                Text(manga.author ?? " ")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
         }
-        .padding(8)
-        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .contentShape(Rectangle())
     }
 
     private var cover: some View {
         Color.clear
-            .aspectRatio(2.0 / 3.0, contentMode: .fit)
+            .aspectRatio(aspectRatio, contentMode: .fit)
             .overlay {
                 CachedCover(url: manga.thumbnailURL.flatMap { URL(string: $0) })
+            }
+            .overlay(alignment: .bottomLeading) {
+                if titleOnCover {
+                    Text(title ?? manga.title)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.85)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding([.horizontal, .bottom], 8)
+                        .padding(.top, 18)
+                        .background {
+                            LinearGradient(stops: [
+                                .init(color: .clear, location: 0),
+                                .init(color: .black.opacity(0.8), location: 0.3),
+                                .init(color: .black.opacity(0.92), location: 1)
+                            ], startPoint: .top, endPoint: .bottom)
+                        }
+                }
             }
             .overlay(alignment: .topLeading) {
                 if let rank {
@@ -2187,26 +2422,28 @@ private struct WindowChips: View {
     let choose: (Int) -> Void
 
     var body: some View {
-        HStack(spacing: 8) {
-            ForEach(windows.indices, id: \.self) { index in
-                let active = index == selection
-                Button {
-                    guard !active else { return }
-                    choose(index)
-                } label: {
-                    Text(windows[index])
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(active ? Color.primary : Color.secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(
-                            active ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.clear),
-                            in: Capsule()
-                        )
-                        .contentShape(Capsule())
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                ForEach(windows.indices, id: \.self) { index in
+                    let active = index == selection
+                    Button {
+                        guard !active else { return }
+                        choose(index)
+                    } label: {
+                        Text(windows[index])
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(active ? Color.primary : Color.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .glassEffect(
+                                active ? .regular.tint(.accentColor.opacity(0.22)).interactive() : .regular.interactive(),
+                                in: Capsule()
+                            )
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(active ? [.isSelected] : [])
                 }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(active ? [.isSelected] : [])
             }
         }
     }
@@ -2284,59 +2521,74 @@ private struct DiscoverView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Text("Discover").font(.title.bold())
+                Text("Discover")
+                    .font(.title.bold())
+                    .padding(.horizontal, Layout.edge)
                 if suggestionsLoading || !suggestions.isEmpty {
                     forYou
                 }
                 if comick != nil {
                     comickShelves
-                    Divider().padding(.vertical, 2)
+                    Divider()
+                        .padding(.horizontal, Layout.edge)
+                        .padding(.vertical, 2)
                 }
-                Text("From a thread").font(.title3.bold())
-                Text("Paste a Reddit post and its comments. A link alone cannot be read.")
-                    .foregroundStyle(.secondary)
-                TextEditor(text: $text)
-                    .frame(minHeight: 150)
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(.secondary.opacity(0.3)))
-                Toggle("Use AI", isOn: $useAI)
-                if useAI {
-                    Text(ai.configured
-                         ? "The pasted text is sent to \(ai.model) at this endpoint and charges may apply."
-                         : "No AI key yet. Add one in Settings → AI recommendations, or leave this off.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    TextField("HTTPS endpoint", text: $ai.endpoint)
-                    TextField("Model", text: $ai.model)
-                    SecureField(ai.configured ? "Key saved in the Keychain" : "API key", text: $aiKey)
-                    if !aiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Button("Save Key") {
-                            ai.setKey(aiKey)
-                            aiKey = ""
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("From a thread").font(.title3.bold())
+                    Text("Paste a Reddit post and its comments. A link alone cannot be read.")
+                        .foregroundStyle(.secondary)
+                    TextEditor(text: $text)
+                        .frame(minHeight: 150)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(.secondary.opacity(0.3)))
+                    Toggle("Use AI", isOn: $useAI)
+                    if useAI {
+                        Text(ai.configured
+                             ? "The pasted text is sent to \(ai.model) at this endpoint and charges may apply."
+                             : "No AI key yet. Add one in Settings → AI recommendations, or leave this off.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        TextField("HTTPS endpoint", text: $ai.endpoint)
+                        TextField("Model", text: $ai.model)
+                        SecureField(ai.configured ? "Key saved in the Keychain" : "API key", text: $aiKey)
+                        if !aiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Button("Save Key") {
+                                ai.setKey(aiKey)
+                                aiKey = ""
+                            }
                         }
+                    } else {
+                        Text("Local pattern matching; no API key required.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
-                } else {
-                    Text("Local pattern matching; no API key required.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Button("Find recommendations") { scan() }
-                    .disabled(busy || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (useAI && !ai.configured))
-                if busy { ProgressView("Reading thread…") }
-                if let error { Text(error).foregroundStyle(.red) }
-                if searched && recommendations.isEmpty && !busy && error == nil {
-                    Text("No recommendations found.").foregroundStyle(.secondary)
-                }
-                ForEach(recommendations) { recommendation in
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(recommendation.title).font(.headline)
-                        if let quote = recommendation.quote { Text("“\(quote)”").font(.callout) }
-                        if let why = recommendation.why { Text(why).font(.caption).foregroundStyle(.secondary) }
-                        Button("Find reading sources") {
-                            lookUp(Lookup(title: recommendation.title))
+                    Button("Find recommendations") { scan() }
+                        .disabled(busy || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (useAI && !ai.configured))
+                    if busy { ProgressView("Reading thread…") }
+                    if let error { Text(error).foregroundStyle(.red) }
+                    if searched && recommendations.isEmpty && !busy && error == nil {
+                        Text("No recommendations found.").foregroundStyle(.secondary)
+                    }
+                    ForEach(recommendations) { recommendation in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(recommendation.title).font(.headline)
+                            if let quote = recommendation.quote { Text("“\(quote)”").font(.callout) }
+                            if let why = recommendation.why { Text(why).font(.caption).foregroundStyle(.secondary) }
+                            Button("Find reading sources") {
+                                lookUp(Lookup(title: recommendation.title))
+                            }
                         }
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding()
-                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(Layout.cardPadding)
+                        .cardSurface()
+                    }
                 }
-            }.padding()
+                .padding(.horizontal, Layout.edge)
+            }
+            .padding(.bottom, 16)
         }
+        #if os(macOS)
+        .contentMargins(.top, turboStatus == nil ? Layout.chrome : 0, for: .scrollContent)
+        #else
+        .tabContentInsets()
+        #endif
         .task(id: comick?.id) { await loadComick() }
         .task(id: recommendationKey) { await loadSuggestions() }
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -2349,6 +2601,9 @@ private struct DiscoverView: View {
                 }
                 .padding(12)
                 .background(.bar)
+                #if os(macOS)
+                .padding(.top, Layout.header)
+                #endif
             }
         }
         .onDisappear(perform: cancelTurbo)
@@ -2520,14 +2775,17 @@ private struct DiscoverView: View {
                     .help("Show Comick's English name where it lists one")
                     .accessibilityLabel("Show English titles on Comick")
             }
+            .padding(.horizontal, Layout.edge)
             Text(turboMode ? "Turbo on" : "Tap a title to find reading sources")
                 .font(.caption).foregroundStyle(.secondary)
+                .padding(.horizontal, Layout.edge)
             if comickWindows.count > 1 {
                 WindowChips(windows: comickWindows, selection: windowIndex) { index in
                     guard index != windowIndex else { return }
                     windowIndex = index
                     Task { await loadComick(refresh: true) }
                 }
+                .padding(.horizontal, Layout.edge)
             }
             if let comickError {
                 HStack(spacing: 10) {
@@ -2535,14 +2793,17 @@ private struct DiscoverView: View {
                     Button("Try Again") { Task { await loadComick() } }
                         .buttonStyle(.glass)
                 }
+                .padding(.horizontal, Layout.edge)
             } else if !comickLoaded {
                 ProgressView().controlSize(.small).frame(height: 90)
             } else if comickSections.isEmpty {
                 Text("Comick returned no titles.").font(.callout).foregroundStyle(.secondary)
+                    .padding(.horizontal, Layout.edge)
             } else {
                 ForEach(comickSections) { section in
                     VStack(alignment: .leading, spacing: 8) {
                         Text(section.title).font(.headline)
+                            .padding(.horizontal, Layout.edge)
                         ScrollView(.horizontal) {
                             LazyHStack(alignment: .top, spacing: 2) {
                                 ForEach(Array(section.mangas.enumerated()), id: \.element.id) { index, manga in
@@ -2568,6 +2829,7 @@ private struct DiscoverView: View {
                                 }
                             }
                         }
+                        .padding(.horizontal, Layout.cards)
                         .scrollIndicators(.never)
                     }
                 }
@@ -2754,7 +3016,7 @@ private struct DiscoverView: View {
                 Spacer(minLength: 12)
                 Button("Done") { picked = nil }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, Layout.edge)
             .padding(.top, 16)
             .padding(.bottom, 10)
 
@@ -2785,7 +3047,7 @@ private struct DiscoverView: View {
                     .buttonStyle(.glass)
                     .disabled(searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, Layout.edge)
             .padding(.bottom, 14)
 
             Divider()
@@ -2818,7 +3080,7 @@ private struct DiscoverView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-                .padding(14)
+                .padding(Layout.edge)
 
                 if !found.isEmpty {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 6)], spacing: 6) {
@@ -2837,7 +3099,7 @@ private struct DiscoverView: View {
                             .buttonStyle(CardButtonStyle())
                         }
                     }
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, Layout.cards)
                 }
                 if finding {
                     ProgressView()
@@ -3032,8 +3294,9 @@ struct InAppBrowser: View {
                     capture()
                     dismiss()
                 }
+                .buttonStyle(.glass)
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, Layout.edge)
             .padding(.vertical, 12)
 
             Divider()

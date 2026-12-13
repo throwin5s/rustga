@@ -1495,7 +1495,7 @@ struct MangaBakaReportView: View {
                                                     Button("Find it by hand…") {
                                                         importer.beginMatch(issue)
                                                     }
-                                                    .buttonStyle(.bordered)
+                                                    .buttonStyle(.glass)
                                                     .font(.caption)
                                                 }
                                                 if issue.kind == .unmatched || issue.kind == .ambiguous {
@@ -1503,7 +1503,7 @@ struct MangaBakaReportView: View {
                                                         importer.retry(bakaID: issue.bakaID,
                                                                        preferredSource: preferredSource)
                                                     }
-                                                    .buttonStyle(.bordered)
+                                                    .buttonStyle(.glass)
                                                     .font(.caption)
                                                     .disabled(importer.busy)
                                                 }

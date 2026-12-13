@@ -94,6 +94,13 @@ struct Chapter: Codable, Identifiable, Hashable {
 
     var id: String { url }
 
+    var isCombinedRelease: Bool {
+        name.range(
+            of: #"^\s*(?:(?:chapters?|chs?\.?)\s*[:#]?\s*)?#?\d+(?:\.\d+)?\s*(?:[+&–—-]|and\b)\s*#?\d+(?:\.\d+)?\b"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+    }
+
     // Numbered releases share completion; unnumbered entries are distinct.
     var readingKey: String { number.map { "number:\($0 == 0 ? 0 : $0)" } ?? "url:\(url)" }
 
@@ -338,6 +345,10 @@ final class LibraryStore: ObservableObject {
         } else {
             keys.remove(chapter.readingKey)
         }
+        // A series with no history has nothing to unmark, and a mark that
+        // changes no key must not add an entry or save the store again.
+        if previous == nil && !read { return }
+        if keys == (previous?.completedChapters ?? []) { return }
         let progress = ReadingProgress(
             sourceID: sourceID,
             manga: manga,
@@ -370,6 +381,10 @@ final class LibraryStore: ObservableObject {
                 keys.remove(chapter.readingKey)
             }
         }
+        // Same as the single chapter: nothing to unmark without an entry, and
+        // no change means no new history entry and no save.
+        if previous == nil && !read { return }
+        if keys == (previous?.completedChapters ?? []) { return }
         let progress = ReadingProgress(
             sourceID: sourceID,
             manga: manga,
@@ -605,6 +620,7 @@ struct DownloadedManga: Decodable, Identifiable {
 /// A download's last progress line; `running` goes false when it settles.
 struct DownloadStatus: Decodable {
     let running: Bool
+    let progress: Double?
     let message: String
     let error: String?
 }

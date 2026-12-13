@@ -182,13 +182,15 @@ struct DownloadJob {
 struct JobState {
     running: bool,
     message: String,
+    progress: Option<f64>,
     error: Option<String>,
 }
 
 impl DownloadJob {
-    fn report(&self, message: String) {
+    fn report(&self, message: String, progress: Option<f64>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.message = message;
+        state.progress = progress;
     }
 
     fn finish(&self, result: Result<(), String>) {
@@ -206,6 +208,8 @@ impl DownloadJob {
 struct DownloadSnapshot {
     running: bool,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    progress: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -247,6 +251,7 @@ fn start_download(source_id: u64, manga_json: &str, chapters_json: &str) -> Resu
         state: Mutex::new(JobState {
             running: true,
             message: "Starting download…".to_owned(),
+            progress: None,
             error: None,
         }),
     });
@@ -262,7 +267,7 @@ fn start_download(source_id: u64, manga_json: &str, chapters_json: &str) -> Resu
             &manga,
             &chapters,
             worker.cancel.as_ref(),
-            |_, message| worker.report(message),
+            |_, message, progress| worker.report(message, progress),
         );
         worker.finish(result);
     });
@@ -275,6 +280,7 @@ fn download_snapshot(id: u64) -> Result<DownloadSnapshot, String> {
     Ok(DownloadSnapshot {
         running: state.running,
         message: state.message.clone(),
+        progress: state.progress,
         error: state.error.clone(),
     })
 }
@@ -282,7 +288,8 @@ fn download_snapshot(id: u64) -> Result<DownloadSnapshot, String> {
 fn cancel_download(id: u64) {
     if let Ok(job) = job_of(id) {
         job.cancel.store(true, Ordering::Relaxed);
-        job.report("Cancelling…".to_owned());
+        let mut state = job.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.message = "Cancelling…".to_owned();
     }
 }
 
@@ -523,7 +530,8 @@ pub unsafe extern "C" fn rustga_download_start_json(
     into_c_string(reply_of(start_download(source_id, &manga, &chapters)))
 }
 
-/// Progress of a download: `{ running, message, error? }`.
+/// Progress of a download: `{ running, message, progress?, error? }`.
+/// `progress` is the fraction of pages saved in the current chapter.
 ///
 /// # Safety
 ///
@@ -671,7 +679,7 @@ mod tests {
             &manga,
             std::slice::from_ref(&chapter),
             &AtomicBool::new(false),
-            |_, _| {},
+            |_, _, _| {},
         )
         .unwrap();
 

@@ -622,7 +622,7 @@ impl App {
                 &manga,
                 &chapters,
                 &cancel,
-                |chapter, message| {
+                |chapter, message, _| {
                     let _ = tx.send((
                         0,
                         Event::DownloadProgress(

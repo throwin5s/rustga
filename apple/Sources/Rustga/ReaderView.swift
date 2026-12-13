@@ -347,14 +347,33 @@ struct ReaderView: View {
     /// reader or across the app.
     @AppStorage("hideStatusBarInReader") private var hideStatusBarInReader = false
     @AppStorage("hideStatusBarInApp") private var hideStatusBarInApp = false
-    @State private var chapter: Chapter
-    /// The chapter the scroll view shows. Opening another chapter replaces it,
-    /// so only that chapter's pages are ever on screen and in memory.
+    /// The chapter a load was asked for. Opening a chapter sets it and asks
+    /// for a load; a chapter added below the reader does neither.
+    @State private var requestedChapter: Chapter
+    /// Changes with every load, so a chapter can be opened again after the
+    /// reader has scrolled past it.
+    @State private var loadID = UUID()
+    /// The chapters the scroll view holds: the one being read and the one
+    /// below it. The chapter passed is dropped as soon as it is entirely
+    /// above the window, so the scroll view never grows with the reading and
+    /// the pages left behind are released.
     @State private var segments: [Segment] = []
     /// The chapter the bar names: the one at the top of the scroll view.
     @State private var showing: Chapter
     /// Page lists fetched ahead of time for the chapter that follows this one.
     @State private var preparedPages: [String: [Page]] = [:]
+    /// Chapters whose page list is being fetched, so a seam that is waiting
+    /// does not ask the source twice.
+    @State private var preparing: Set<String> = []
+    /// Chapters whose page list could not be fetched, so passing a seam does
+    /// not keep asking the source.
+    @State private var prepareFailed: Set<String> = []
+    /// The scroll move that keeps the reader's place when the chapter above
+    /// is dropped.
+    @State private var trim: ChapterTrim?
+    /// Changes when a chapter is loaded, so its scroll view is a new one and
+    /// starts where the reader left off instead of where the old one was.
+    @State private var viewID = UUID()
     @State private var message: String?
     @State private var loading = true
     /// A next chapter is loading while the current pages stay readable.
@@ -364,15 +383,14 @@ struct ReaderView: View {
     /// Scroll distance since the bar last moved, so slow trackpad scrolling
     /// still counts and jitter cannot flip the bar back and forth.
     @State private var scrollTravel: CGFloat = 0
-    /// A chapter that opens shorter than the screen has nowhere to scroll, so
-    /// its end control stays a tap instead of firing automatically.
-    @State private var didScroll = false
+    /// Where the chapter added below this one begins in the scroll view's own
+    /// coordinates, measured while the pages above it still lay it out.
+    @State private var seam: (chapter: String, y: CGFloat)?
     @State private var advancing = false
     @State private var resume: ReadingProgress?
     @State private var visiblePage: String?
     @State private var userScrolling = false
     @State private var pendingPage: String?
-    @State private var nearEnd = false
     /// Chapters already marked read, so reaching a last page records it once.
     @State private var finished: Set<String> = []
     /// Position inside the page slider while its thumb is held.
@@ -434,7 +452,7 @@ struct ReaderView: View {
         self.onBack = onBack
         self.onProgress = onProgress
         _resume = State(initialValue: resume)
-        _chapter = State(initialValue: chapter)
+        _requestedChapter = State(initialValue: chapter)
         _showing = State(initialValue: chapter)
     }
 
@@ -449,6 +467,12 @@ struct ReaderView: View {
     /// Every page the scroll view holds, in reading order.
     private var pages: [Page] {
         segments.flatMap(\.pages)
+    }
+
+    /// The pages of the chapter at the top of the window. The chapter below
+    /// is there for the scroll; this chapter is what the slider counts.
+    private var showingPages: [Page] {
+        segment(of: showing)?.pages ?? []
     }
 
     /// The next chapter is one row earlier because the list runs newest first.
@@ -511,7 +535,7 @@ struct ReaderView: View {
                 if let nextFailure {
                     failureBar(nextFailure)
                 }
-                if showHeader && pages.count > 1 {
+                if showHeader && showingPages.count > 1 {
                     scrubber
                 }
             }
@@ -519,7 +543,7 @@ struct ReaderView: View {
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: nextFailure)
             .zIndex(2)
         }
-        .task(id: chapter.id) { await load() }
+        .task(id: loadID) { await load() }
         // A check passed in the browser changes the answer the site gives, so
         // the refused pages ask again rather than waiting for a tap. Their own
         // task ids carry the version; a chapter with no pages reloads here.
@@ -581,7 +605,7 @@ struct ReaderView: View {
                 HStack(spacing: 10) {
                     if message.contains("browser check") {
                         Button("Site check") { openSiteCheck() }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.glassProminent)
                     }
                     Button("Try Again") { Task { await load() } }
                         .buttonStyle(.glass)
@@ -597,12 +621,27 @@ struct ReaderView: View {
                     ScrollView([.vertical, .horizontal]) {
                         chapterStack
                         .coordinateSpace(name: ChapterSpace.name)
-                        .onPreferenceChange(ChapterPageFramesKey.self) { pageFrames = $0 }
+                        .onPreferenceChange(ChapterPageFramesKey.self) { frames in
+                            pageFrames = frames
+                            // The seam is measured while the chapter below is
+                            // still near the window. Once the reader has
+                            // scrolled past it, its first page can be too far
+                            // above to be laid out again.
+                            if let second = segments.dropFirst().first,
+                               seam?.chapter != second.chapter.id,
+                               let first = second.pages.first,
+                               let frame = frames.frames[first.id] {
+                                seam = (second.chapter.id, frame.minY)
+                            }
+                        }
                         .scrollTargetLayout()
                         // The zoom is anchored from inside the content, where
                         // the offset can be written after the pages are laid
                         // out.
                         .background { ChapterOffset(offset: zoomOffset) }
+                        // A dropped chapter above the window is corrected the
+                        // same way, once.
+                        .background { ChapterTrimmer(request: trim) }
                         #if os(macOS)
                         // A desktop chapter is magnified by this hidden view
                         // through the scroll view that holds it.
@@ -639,7 +678,11 @@ struct ReaderView: View {
                         if userScrolling && !scrolling {
                             if let visiblePage { pendingPage = visiblePage }
                             saveScrollProgress()
-                            openNextIfAtEnd()
+                            // Dropping a chapter is a still moment's work: it
+                            // moves the offset, which a moving scroll view
+                            // would fight.
+                            trimIfNeeded()
+                            appendIfNeeded()
                         }
                         userScrolling = scrolling
                     }
@@ -649,13 +692,8 @@ struct ReaderView: View {
                         if reached.chapter.id != showing.id {
                             showing = reached.chapter
                         }
-                        // A chapter's own last page is what marks it as read.
-                        if let last = reached.pages.last, last.id == id,
-                           finished.insert(reached.chapter.id).inserted {
-                            onProgress(reached.chapter, last.index, true)
-                        }
                     }
-                    .id(chapter.id)
+                    .id(viewID)
                     .onScrollGeometryChange(for: ScrollMetrics.self) { geometry in
                         ScrollMetrics(
                             x: geometry.contentOffset.x,
@@ -668,14 +706,23 @@ struct ReaderView: View {
                         if let top = pageFrames.page(at: new.y), visiblePage != top {
                             visiblePage = top
                         }
-                        // How much of the chapter is left below the window. A
-                        // magnified chapter shows less of it, so the window's
-                        // own height is what is scaled down, not the content.
-                        let remaining = pageFrames.height - new.y - viewport.height / max(zoom, 1)
-                        let atEnd = remaining <= 24
-                        if nearEnd != atEnd { nearEnd = atEnd }
+                        // A chapter is finished when the far edge of its last
+                        // page is seen, not when that page's top appears. A
+                        // chapter that fits on the screen has no end to scroll
+                        // to, so it is finished as soon as it is shown; a long
+                        // one only after its end is read.
+                        let bottom = new.y + viewport.height / max(zoom, 1)
+                        for segment in segments {
+                            guard let last = segment.pages.last,
+                                  let frame = pageFrames.frames[last.id],
+                                  frame.maxY <= bottom + 1 else { continue }
+                            finishReading(segment.chapter)
+                        }
+                        // The next chapter is put below this one before the
+                        // reader can reach the seam, so the scroll continues
+                        // into it without a stop.
+                        if segments.count == 1 { appendIfNeeded() }
                         if userScrolling { scanScroll(new.y - old.y) }
-                        if atEnd { openNextIfAtEnd() }
                         if new.y != old.y { lastScroll = Date() }
                     }
                 }
@@ -688,7 +735,7 @@ struct ReaderView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-                    .background(.regularMaterial, in: Capsule())
+                    .glassEffect(.regular, in: Capsule())
                     .overlay {
                         Capsule().strokeBorder(.white.opacity(0.08))
                     }
@@ -741,7 +788,7 @@ struct ReaderView: View {
     }
 
     private var currentPage: Int {
-        pages.firstIndex { $0.id == visiblePage } ?? 0
+        showingPages.firstIndex { $0.id == visiblePage } ?? 0
     }
 
     /// Page slider shown with the chapter bar. The jump happens when the thumb
@@ -749,7 +796,7 @@ struct ReaderView: View {
     /// for every intermediate page.
     private var scrubber: some View {
         HStack(spacing: 12) {
-            Text("\(displayedPageNumber) / \(pages.count)")
+            Text("\(displayedPageNumber) / \(showingPages.count)")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .frame(minWidth: 54, alignment: .leading)
@@ -759,7 +806,7 @@ struct ReaderView: View {
                     get: { scrubbing ? scrub : Double(currentPage) },
                     set: { scrub = $0 }
                 ),
-                in: 0...Double(max(pages.count - 1, 0)),
+                in: 0...Double(max(showingPages.count - 1, 0)),
                 step: 1,
                 onEditingChanged: { editing in
                     if editing {
@@ -776,12 +823,12 @@ struct ReaderView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .background(.regularMaterial, in: Capsule())
+        .glassEffect(.regular, in: Capsule())
         .overlay {
             Capsule().strokeBorder(.white.opacity(0.08))
         }
         .shadow(color: .black.opacity(0.25), radius: 12, y: 5)
-        .padding(.horizontal, 22)
+        .padding(.horizontal, Layout.edge)
         // A magnified chapter has a scroll bar at the bottom of the window, so
         // the slider sits above it instead of on top of it.
         .padding(.bottom, zoom > 1 ? 34 : 22)
@@ -790,21 +837,21 @@ struct ReaderView: View {
 
     private var displayedPageNumber: Int {
         let index = scrubbing ? Int(scrub) : currentPage
-        return min(max(index + 1, 1), max(pages.count, 1))
+        return min(max(index + 1, 1), max(showingPages.count, 1))
     }
 
     private func jump(to index: Int) {
-        guard pages.indices.contains(index) else { return }
+        guard showingPages.indices.contains(index) else { return }
         userScrolling = false
         pendingPage = nil
-        let page = pages[index]
+        let page = showingPages[index]
         visiblePage = page.id
         scrollTarget = ChapterScrollTarget(page: page.id)
         if let segment = segment(of: page.id) {
             showing = segment.chapter
             onProgress(segment.chapter, page.index, false)
         }
-        PageImages.shared.prefetch(sourceID: sourceID, pages: Array(pages[index...].prefix(3)))
+        PageImages.shared.prefetch(sourceID: sourceID, pages: Array(showingPages[index...].prefix(3)))
     }
 
     private func failureBar(_ message: String) -> some View {
@@ -831,9 +878,9 @@ struct ReaderView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(.regularMaterial, in: Capsule())
+        .glassEffect(.regular, in: Capsule())
         .shadow(color: .black.opacity(0.25), radius: 12, y: 5)
-        .padding(.horizontal, 22)
+        .padding(.horizontal, Layout.edge)
     }
 
     private func toggleHeader() {
@@ -847,9 +894,6 @@ struct ReaderView: View {
     /// only way to reveal it.
     private func scanScroll(_ delta: CGFloat) {
         guard delta != 0 else { return }
-        if !didScroll, abs(delta) >= 1 {
-            didScroll = true
-        }
         guard showHeader else { return }
         if delta > 0 {
             scrollTravel += delta
@@ -937,16 +981,49 @@ struct ReaderView: View {
         #endif
     }
 
-    /// Reaching the end of a chapter opens the next one.
+    /// Puts the next chapter below this one, so scrolling past the end of a
+    /// chapter reaches the next without a stop.
     ///
-    /// The pages are not joined under this chapter: an appended chapter
-    /// inflated the page count, kept every page of it in memory and made a long
-    /// scroll heavier the further the reader went.
-    private func openNextIfAtEnd() {
-        guard nearEnd, userScrolling, didScroll, !advancing, !loading,
-              nextFailure == nil, let next = nextChapter else { return }
-        finishReading(showing)
-        open(next)
+    /// Only two chapters are held: the one being read and the one after it.
+    /// No chapter is added below until the chapter above has been dropped, so
+    /// a long read cannot grow the scroll view, and the pages left behind are
+    /// released instead of piling up.
+    private func appendIfNeeded() {
+        guard segments.count == 1, !advancing, !loading, nextFailure == nil,
+              let next = nextChapter, segment(of: next) == nil,
+              !prepareFailed.contains(next.id) else { return }
+        if let ready = preparedPages[next.id] {
+            add(next, pages: ready)
+        } else {
+            prepare(next)
+        }
+    }
+
+    private func add(_ next: Chapter, pages: [Page]) {
+        guard segments.count == 1, segment(of: next) == nil,
+              nextChapter?.id == next.id else { return }
+        segments.append(Segment(chapter: next, pages: pages))
+        PageImages.shared.prefetch(sourceID: sourceID, pages: Array(pages.prefix(4)))
+        if let following = chapter(after: next) {
+            prepare(following)
+        }
+    }
+
+    /// Drops the chapter above the window once it has scrolled out of sight.
+    ///
+    /// The scroll view keeps its own offset when content above it is removed,
+    /// so the spot read into the chapter below is written back after the drop.
+    /// Without that the reader jumped down by the height of the dropped
+    /// chapter.
+    private func trimIfNeeded() {
+        guard segments.count > 1, let seam, let second = segments.last,
+              second.chapter.id == seam.chapter,
+              scrolled.y >= seam.y + 1 else { return }
+        let offset = CGPoint(x: scrolled.x, y: scrolled.y - seam.y)
+        segments.removeFirst()
+        self.seam = nil
+        trim = ChapterTrim(offset: offset)
+        appendIfNeeded()
     }
 
     /// Marks the chapter being left as read, including a last page too short to
@@ -958,7 +1035,7 @@ struct ReaderView: View {
     }
 
     private func open(_ next: Chapter) {
-        guard !advancing, next.id != chapter.id else { return }
+        guard !advancing, next.id != showing.id else { return }
         // A chapter already below this one is scrolled to rather than fetched
         // again, which keeps a next chapter that is ready a smooth move.
         if segment(of: next) != nil {
@@ -970,7 +1047,8 @@ struct ReaderView: View {
         if preparedPages[next.id] == nil && !pages.isEmpty {
             switching = true
         }
-        chapter = next
+        requestedChapter = next
+        loadID = UUID()
     }
 
     /// Moves to a chapter that is already in the scroll view.
@@ -979,7 +1057,6 @@ struct ReaderView: View {
         scrollTravel = 0
         userScrolling = false
         pendingPage = nil
-        nearEnd = false
         showing = next
         visiblePage = first.id
         scrollTarget = ChapterScrollTarget(page: first.id)
@@ -1054,18 +1131,18 @@ struct ReaderView: View {
             }
 
             if let shown = segment(of: showing), !shown.pages.isEmpty, !switching {
-                Text("\(shown.pages.count) pages")
+                Text(shown.pages.count == 1 ? "1 page" : "\(shown.pages.count) pages")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, Layout.edge)
         .padding(.vertical, 12)
         .background(.bar)
     }
 
     private func load() async {
-        let requested = chapter
+        let requested = requestedChapter
         let sourceID = self.sourceID
         let hasPages = !pages.isEmpty
         guard !hasPages || segments.first?.chapter.id != requested.id else { return }
@@ -1073,7 +1150,6 @@ struct ReaderView: View {
             loading = true
         }
         message = nil
-        didScroll = false
         if hasPages && preparedPages[requested.id] == nil {
             switching = true
         }
@@ -1087,13 +1163,16 @@ struct ReaderView: View {
                     try Core.pages(sourceID: sourceID, chapter: requested)
                 }.value
             }
-            guard !Task.isCancelled, chapter.id == requested.id else { return }
+            guard !Task.isCancelled, requestedChapter.id == requested.id else { return }
             saveScrollProgress()
-            nearEnd = false
             finished = []
             segments = [Segment(chapter: requested, pages: loaded)]
             preparedPages[requested.id] = loaded
+            prepareFailed.remove(requested.id)
             showing = requested
+            seam = nil
+            trim = nil
+            viewID = UUID()
             userScrolling = false
             zoom = 1
             #if os(macOS)
@@ -1116,11 +1195,8 @@ struct ReaderView: View {
                     PageImages.shared.prefetch(sourceID: sourceID, pages: Array(loaded[start...].prefix(4)))
                 }
             }
-            if let next = nextChapter {
-                prepare(next)
-            }
         } catch {
-            guard !Task.isCancelled, chapter.id == requested.id else { return }
+            guard !Task.isCancelled, requestedChapter.id == requested.id else { return }
             if pages.isEmpty {
                 message = error.localizedDescription
                 if message?.contains("browser check") == true {
@@ -1129,31 +1205,42 @@ struct ReaderView: View {
             } else {
                 // The next chapter failed to open; keep reading the one that is
                 // already on screen instead of turning the reader blank.
-                chapter = showing
                 nextFailure = "Couldn’t open the next chapter."
             }
         }
         advancing = false
         loading = false
         switching = false
+        // A chapter that just opened gets the chapter after it below, so the
+        // scroll never stops at a seam.
+        appendIfNeeded()
     }
 
     /// Fetches the next chapter's page list and first images while the reader
     /// is still on the current chapter. The page list is small; the expensive
     /// part is the first page images, so those are decoded ahead too.
     private func prepare(_ next: Chapter) {
-        guard preparedPages[next.id] == nil else { return }
+        guard preparedPages[next.id] == nil, !preparing.contains(next.id) else { return }
+        preparing.insert(next.id)
         let sourceID = self.sourceID
         Task {
+            defer { preparing.remove(next.id) }
             do {
                 let prepared = try await Task.detached(priority: .utility) {
                     try Core.pages(sourceID: sourceID, chapter: next)
                 }.value
                 guard !Task.isCancelled else { return }
                 preparedPages[next.id] = prepared
+                prepareFailed.remove(next.id)
                 PageImages.shared.prefetch(sourceID: sourceID, pages: Array(prepared.prefix(4)))
+                // The seam is added as soon as the pages are known, so a
+                // reader scrolling toward it never waits.
+                if segments.count == 1, nextChapter?.id == next.id {
+                    add(next, pages: prepared)
+                }
             } catch {
-                // The foreground load reports the failure if the reader reaches it.
+                // A chapter the reader asks for reports the failure itself.
+                prepareFailed.insert(next.id)
             }
         }
     }
@@ -1256,7 +1343,7 @@ private struct PageImage: View {
                     HStack(spacing: 8) {
                         if failed.contains("browser check") {
                             Button("Site check") { onSiteCheck() }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(.glassProminent)
                         }
                         Button("Retry") { attempt += 1 }
                             .buttonStyle(.glass)

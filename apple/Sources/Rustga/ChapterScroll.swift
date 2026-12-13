@@ -297,3 +297,119 @@ struct ChapterOffset: UIViewRepresentable {
     }
 }
 #endif
+
+/// A scroll move that keeps the reader's place when the chapter above the
+/// window is dropped.
+///
+/// A scroll view keeps its offset when pages above it are removed, which would
+/// show a spot as far past the seam as the dropped chapter was tall. The move
+/// is written in the layout that follows the drop, before the window is drawn.
+///
+/// It happens once per request: the reader scrolls itself afterwards, and a
+/// move repeated on every layout would fight that.
+struct ChapterTrim: Equatable {
+    let offset: CGPoint
+    let token = UUID()
+}
+
+#if os(macOS)
+struct ChapterTrimmer: NSViewRepresentable {
+    let request: ChapterTrim?
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> TrimView {
+        let view = TrimView()
+        view.coordinator = context.coordinator
+        return view
+    }
+
+    func updateNSView(_ view: TrimView, context: Context) {
+        context.coordinator.request = request
+    }
+
+    final class TrimView: NSView {
+        weak var coordinator: Coordinator?
+
+        override func layout() {
+            super.layout()
+            coordinator?.apply(in: enclosingScrollView)
+        }
+    }
+
+    final class Coordinator {
+        var request: ChapterTrim?
+        private var applied: UUID?
+
+        func apply(in scroll: NSScrollView?) {
+            guard let request, request.token != applied,
+                  let scroll, let document = scroll.documentView else { return }
+            applied = request.token
+            let clip = scroll.contentView
+            let furthest = max(0, document.frame.height - clip.bounds.height)
+            let point = NSPoint(
+                x: min(max(request.offset.x, 0), max(0, document.frame.width - clip.bounds.width)),
+                y: min(max(request.offset.y, 0), furthest)
+            )
+            clip.scroll(to: point)
+            scroll.reflectScrolledClipView(clip)
+        }
+    }
+}
+#else
+struct ChapterTrimmer: UIViewRepresentable {
+    let request: ChapterTrim?
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> TrimView {
+        let view = TrimView()
+        view.coordinator = context.coordinator
+        return view
+    }
+
+    func updateUIView(_ view: TrimView, context: Context) {
+        context.coordinator.request = request
+    }
+
+    final class TrimView: UIView {
+        weak var coordinator: Coordinator?
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            coordinator?.apply(in: enclosingScrollView)
+        }
+
+        private var enclosingScrollView: UIScrollView? {
+            var view: UIView? = superview
+            while let candidate = view {
+                if let scroll = candidate as? UIScrollView {
+                    return scroll
+                }
+                view = candidate.superview
+            }
+            return nil
+        }
+    }
+
+    final class Coordinator {
+        var request: ChapterTrim?
+        private var applied: UUID?
+
+        func apply(in scroll: UIScrollView?) {
+            guard let request, request.token != applied, let scroll else { return }
+            applied = request.token
+            let furthest = max(0, scroll.contentSize.height - scroll.bounds.height)
+            let point = CGPoint(
+                x: min(max(request.offset.x, 0), max(0, scroll.contentSize.width - scroll.bounds.width)),
+                y: min(max(request.offset.y, 0), furthest)
+            )
+            scroll.setContentOffset(point, animated: false)
+        }
+    }
+}
+#endif

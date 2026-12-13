@@ -575,10 +575,11 @@ struct StatsView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
             }
-            .padding(20)
+            .padding([.horizontal, .bottom], Layout.edge)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollIndicators(.never)
+        .tabContentInsets()
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: span)
         .task(id: graphKeys) { await loadPalette() }
     }

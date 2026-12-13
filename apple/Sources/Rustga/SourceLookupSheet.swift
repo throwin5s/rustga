@@ -44,8 +44,9 @@ struct SourceLookupSheet: View {
                 }
                 Spacer(minLength: 12)
                 Button("Done") { dismiss() }
+                    .buttonStyle(.glass)
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, Layout.edge)
             .padding(.top, 16)
             .padding(.bottom, 10)
 
@@ -75,6 +76,8 @@ struct SourceLookupSheet: View {
                         Text("Couldn’t search: \(unavailable.joined(separator: ", "))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, Layout.edge)
                     }
                 }
 
@@ -95,8 +98,8 @@ struct SourceLookupSheet: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
+                .padding(.horizontal, Layout.cards)
+                .padding(.vertical, 16)
             }
         }
         .task(id: title) { await search() }

@@ -236,8 +236,11 @@ struct ShelfMenu: View {
         } label: {
             Label(selection ?? "All", systemImage: "line.3.horizontal.decrease.circle")
                 .font(.callout)
+                .lineLimit(1)
         }
-        .fixedSize()
+        .frame(maxWidth: 200, alignment: .leading)
+        .buttonStyle(.glass)
+        .menuStyle(.button)
         .help("Filter the library by shelf")
         .accessibilityLabel("Library shelf")
     }

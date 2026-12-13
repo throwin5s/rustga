@@ -59,16 +59,13 @@ struct AISettingsSection: View {
     @ObservedObject private var ai = AISettings.shared
     @State private var key = ""
 
+    /// Undecorated: `SettingsGroup` owns the stack, the card and its spacing.
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("AI recommendations")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .textCase(.uppercase)
+        Group {
             TextField("https://api.example.com/v1", text: $ai.endpoint)
             TextField("Model", text: $ai.model)
-            HStack(spacing: 10) {
-                SecureField(ai.configured ? "Key saved in the Keychain" : "API key", text: $key)
+            SecureField(ai.configured ? "Key saved in the Keychain" : "API key", text: $key)
+            HStack(spacing: 8) {
                 Button("Save Key") {
                     ai.setKey(key)
                     key = ""
@@ -78,13 +75,12 @@ struct AISettingsSection: View {
                     Button("Remove", role: .destructive) { ai.setKey("") }
                 }
             }
+            .buttonStyle(.glass)
             Text(ai.configured
                  ? "Discover's “Use AI” reads a pasted thread with this endpoint. The thread is sent there; the key is kept in the Keychain."
                  : "No key yet: Discover matches titles locally, with no network call.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

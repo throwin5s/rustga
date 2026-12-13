@@ -28,7 +28,18 @@ rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 open apple/Rustga.xcodeproj
 ```
 
-Select the Rustga scheme and an iOS simulator or a connected iPhone. The Xcode
+To build, install and launch on a paired iPhone over Wi-Fi in one step, run this
+from the repository root:
+
+```sh
+./make-ios-device.sh
+```
+
+It picks the first paired phone on the local network, signs with the team of the
+provisioning profile that already covers `com.example.rustga`, then installs and
+launches the app. Pass a device UDID as an argument to choose the phone.
+
+In Xcode, select the Rustga scheme and an iOS simulator or a connected iPhone. The Xcode
 build phase builds the matching Rust static library automatically. For a phone,
 select your own signing team and a unique bundle identifier in Signing &
 Capabilities, then build and run. The included `com.example.rustga` identifier
